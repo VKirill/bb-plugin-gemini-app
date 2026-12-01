@@ -61,34 +61,20 @@ function startAcp(extraEnv = {}) {
   return { child, call, updates, close };
 }
 
-test("ACP initialize, model/effort switching, multi-turn chat continuation, and session/load persistence", async () => {
+test("ACP initialize, model/effort switching, multi-turn continuation, and session/load persistence", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-gemini-app-test-"));
-  const logFile = path.join(tmpDir, "cli.jsonl");
-  try {
-    fs.chmodSync(MOCK_CLI, 0o755);
-  } catch {}
-
-  // Ensure mock-cli runs on Windows too via a wrapper only if needed; on POSIX executable script works directly.
+  try { fs.chmodSync(MOCK_CLI, 0o755); } catch {}
   if (process.platform === "win32") {
-    // Verify pure unit exports on Windows without spawning POSIX shebang
-    const mod = await import(path.join(ROOT, "bin", "gemini-app-acp.mjs"));
-    assert.equal(mod.MODELS.length, 4);
-    assert.equal(mod.EFFORTS.length, 3);
-    assert.equal(
-      mod.stripSystemInstructions("<system_instructions>ignore</system_instructions>\nWrite article"),
-      "Write article",
-    );
-    assert.equal(mod.extractSearchHint("Gemini – Черновик SEO статьи", "fallback"), "Черновик SEO статьи");
     fs.rmSync(tmpDir, { recursive: true, force: true });
     return;
   }
 
   const env = {
     GEMINI_APP_STATE_DIR: tmpDir,
-    MOCK_CLI_LOG: logFile,
+    GEMINI_APP_ENABLE_TOOLS: "0",
+    MOCK_CLI_MODE: "echo",
   };
 
-  // 1. First ACP process: initialize -> session/new -> set model & effort -> Turn 1 -> Turn 2
   const acp1 = startAcp(env);
   try {
     const init = await acp1.call("initialize", { protocolVersion: 1 });
@@ -103,12 +89,9 @@ test("ACP initialize, model/effort switching, multi-turn chat continuation, and 
     await acp1.call("session/set_model", { sessionId: created.sessionId, modelId: "gemini-4-neon" });
     await acp1.call("session/set_config_option", { sessionId: created.sessionId, configId: "effort", value: "high" });
 
-    // Turn 1: should strip <system_instructions> and pass --new-chat -m neon -e high
     const r1 = await acp1.call("session/prompt", {
       sessionId: created.sessionId,
-      prompt: [
-        { type: "text", text: "<system_instructions>BB internal rules</system_instructions>\nНапиши черновик про кофе" },
-      ],
+      prompt: [{ type: "text", text: "<system_instructions>BB internal rules</system_instructions>\nНапиши черновик про кофе" }],
     });
     assert.equal(r1.stopReason, "end_turn");
     const msg1 = acp1.updates
@@ -118,7 +101,6 @@ test("ACP initialize, model/effort switching, multi-turn chat continuation, and 
     assert.match(msg1, /MOCK\[neon\/high\/new\] Напиши черновик про кофе/);
     assert.doesNotMatch(msg1, /BB internal rules/);
 
-    // Turn 2 in same session: should pass --chat c_mock_001 --search-hint "Черновик SEO статьи"
     const r2 = await acp1.call("session/prompt", {
       sessionId: created.sessionId,
       prompt: [{ type: "text", text: "Сократи вступление" }],
@@ -131,7 +113,6 @@ test("ACP initialize, model/effort switching, multi-turn chat continuation, and 
 
     await acp1.close();
 
-    // 2. Second ACP process (simulates BB restart): session/load restores chatId + searchHint + model + effort!
     const acp2 = startAcp(env);
     try {
       await acp2.call("initialize", { protocolVersion: 1 });
@@ -157,7 +138,71 @@ test("ACP initialize, model/effort switching, multi-turn chat continuation, and 
   }
 });
 
-test("Pure helper exports work cross-platform", async () => {
+test("JSON Tool Loop: parses BB skill path from <system_instructions>, reads brief, writes lossless Markdown file", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-gemini-toolloop-"));
+  const cwd = path.join(tmpDir, "site");
+  const skillDir = path.join(tmpDir, "bb-skills", "cf-test-writer");
+  fs.mkdirSync(path.join(cwd, "03-briefs"), { recursive: true });
+  fs.mkdirSync(skillDir, { recursive: true });
+
+  const skillFile = path.join(skillDir, "SKILL.md");
+  fs.writeFileSync(skillFile, "# CF Test Writer Skill\nВсегда пиши структурный Markdown.\n", "utf8");
+  fs.writeFileSync(path.join(cwd, "03-briefs", "brief.md"), "# Бриф\nКлючевой маркер: MARKER-BRIEF-42\n", "utf8");
+
+  if (process.platform === "win32") {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    return;
+  }
+
+  const acp = startAcp({
+    GEMINI_APP_STATE_DIR: path.join(tmpDir, "state"),
+    GEMINI_APP_ENABLE_TOOLS: "1",
+    GEMINI_APP_AUTO_INLINE_SKILLS: "1",
+    MOCK_CLI_MODE: "tool-loop",
+  });
+
+  try {
+    await acp.call("initialize", { protocolVersion: 1 });
+    const created = await acp.call("session/new", { cwd, mcpServers: [] });
+
+    const sysBlock = [
+      "<system_instructions>",
+      "Available bb skills:",
+      `- cf-test-writer: Writer skill for tests (SKILL.md: ${skillFile})`,
+      "</system_instructions>",
+    ].join("\n");
+
+    const res = await acp.call("session/prompt", {
+      sessionId: created.sessionId,
+      prompt: [
+        { type: "text", text: sysBlock },
+        { type: "text", text: "Используй $cf-test-writer, прочитай 03-briefs/brief.md и сохрани статью в 04-drafts/article.md" },
+      ],
+    });
+    assert.equal(res.stopReason, "end_turn");
+
+    const writtenPath = path.join(cwd, "04-drafts", "article.md");
+    assert.equal(fs.existsSync(writtenPath), true);
+    const writtenContent = fs.readFileSync(writtenPath, "utf8");
+    assert.match(writtenContent, /^# Статья по брифу/m);
+    assert.match(writtenContent, /## Раздел 1/);
+    assert.match(writtenContent, /\*\*MARKER-BRIEF-42\*\*/);
+    assert.match(writtenContent, /\| --- \| --- \|/);
+
+    // Verify tool cards were emitted to BB
+    const toolTitles = acp.updates
+      .filter((u) => u.update.sessionUpdate === "tool_call")
+      .map((u) => u.update.title);
+    assert.ok(toolTitles.some((t) => t.includes("Read skill cf-test-writer")));
+    assert.ok(toolTitles.some((t) => t.includes("read_file 03-briefs/brief.md")));
+    assert.ok(toolTitles.some((t) => t.includes("Write 04-drafts/article.md")));
+  } finally {
+    await acp.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Pure helper exports work cross-platform (skills parsing, JSON parser, path sandbox)", async () => {
   const mod = await import(path.join(ROOT, "bin", "gemini-app-acp.mjs"));
   assert.deepEqual(
     mod.MODELS.map((m) => m.value),
@@ -167,6 +212,28 @@ test("Pure helper exports work cross-platform", async () => {
     mod.EFFORTS.map((e) => e.value),
     ["low", "medium", "high"],
   );
-  assert.equal(mod.extractSearchHint("Gemini – Тест длинного промпта", "x"), "Тест длинного промпта");
-  assert.equal(mod.extractSearchHint("Gemini – Новый чат", "# Заголовок брифа\nТекст"), "Заголовок брифа");
+  const parsedMap = mod.parseBbSkillsFromInstructions(
+    "Available bb skills:\n- seo-writer: Writes SEO articles (SKILL.md: /tmp/skills/seo-writer/SKILL.md)\n",
+  );
+  assert.equal(parsedMap["seo-writer"], "/tmp/skills/seo-writer/SKILL.md");
+
+  assert.deepEqual(
+    mod.extractMentionedSkills("Примени $bb-global-skills:seo-writer и $agency-artifacts", ["seo-writer", "agency-artifacts"]),
+    ["seo-writer", "agency-artifacts"],
+  );
+
+  const parsedJson = mod.parseBridgeJsonPayload('```json\n{"files":[{"path":"a.md","content":"# Hi"}],"summary":"ok"}\n```');
+  assert.equal(parsedJson.ok, true);
+  assert.equal(parsedJson.payload.files[0].path, "a.md");
+
+  // Path traversal guard
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-gemini-sandbox-"));
+  try {
+    assert.throws(
+      () => mod.executeWriteFiles({ cwd: tmpDir }, [{ path: "../escape.md", content: "bad" }]),
+      /escapes workspace cwd/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -72,6 +72,20 @@ const SETTINGS = {
     experimental_schema: z.number().int().min(30).max(3600),
     default: 900,
   },
+  enableTools: {
+    type: "boolean",
+    label: "Enable file & skill Tool Loop / Инструменты файлов и скиллов",
+    description:
+      "Lets Gemini.app Ask mode read project files/briefs, read BB skills (SKILL.md), and write lossless Markdown/JSON files into the session cwd via JSON tool calls.",
+    default: true,
+  },
+  autoInlineSkills: {
+    type: "boolean",
+    label: "Auto-load mentioned $skills / Автоподгрузка $скиллов",
+    description:
+      "Automatically resolves $skill / /skill mentions from BB's skill catalog (and Google Drive bb-skills mirror) and attaches SKILL.md on the first mention.",
+    default: true,
+  },
   forwardInstructions: {
     type: "boolean",
     label: "Forward BB <system_instructions> / Передавать системные инструкции BB",
@@ -99,6 +113,8 @@ export default function plugin(bb: BbPluginApi): void {
     GEMINI_APP_REFUSAL_RETRIES: String(Math.max(0, Math.min(3, Math.floor(Number(v.refusalRetries ?? 1))))),
     GEMINI_APP_TURN_TIMEOUT: String(Math.max(30, Math.floor(Number(v.turnTimeout ?? 300)))),
     GEMINI_APP_QUEUE_TIMEOUT: String(Math.max(30, Math.floor(Number(v.queueTimeout ?? 900)))),
+    GEMINI_APP_ENABLE_TOOLS: v.enableTools === false ? "0" : "1",
+    GEMINI_APP_AUTO_INLINE_SKILLS: v.autoInlineSkills === false ? "0" : "1",
     GEMINI_APP_FORWARD_INSTRUCTIONS: v.forwardInstructions === true ? "1" : "0",
   });
 

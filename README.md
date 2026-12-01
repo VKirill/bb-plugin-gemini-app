@@ -20,6 +20,11 @@
   - Каждый BB-тред (`sessionId`) привязывается к конкретному чату Gemini (`ZCHATUUID` + `ZROBINCONVERSATIONID` + `searchHint`) в `~/.gemini-app-bridge/acp-sessions.json`.
   - При отправке правок копирайтеру в тот же тред провайдер возвращает окно точно в нужный чат через 3 уровня: прямой клик в `AXOutline` → O(1)-поиск `gemini_search_row_<ZROBINCONVERSATIONID>` → постраничный скролл сайдбара.
   - Проверено эмпирически на **57 реальных чатах** (включая #50, #56 и #57 чаты и длинный бриф **18 449 символов** одним сообщением).
+- **Скиллы BB (`$skill` / `/skill`) и JSON Tool Loop (v0.2.0):**
+  - Извлекает карту BB-скиллов из `<system_instructions>` (`Available bb skills: ... (SKILL.md: ...)`), а также поддерживает резервный поиск в Google Drive (`Мой диск/bb-skills/<slug>/SKILL.md`).
+  - Автоматически подставляет текст явно упомянутого скилла (`$skill` / `/skill`) в промпт.
+  - Реализует протокол инструментов поверх чата Gemini: `read_file`, `list_dir`, `read_skill`, `write_files` (внутри `cwd` сессии с защитой от path traversal) — чтобы Gemini читал брифы и сохранял готовый Markdown на диск **без потери разметки** (в отличие от `copy-button` обычного текста).
+  - Отдаёт нативные карточки `tool_call` / `tool_call_update` в интерфейс BB.
 - **Межпроцессная очередь (`~/.gemini-app-bridge/window.lock`):** безопасная сериализация параллельных тредов BB на одно окно `Gemini.app`.
 - **Авто-повтор при ложных отказах:** если потребительский Gemini возвращает короткую шаблонную отбойку (*«Я просто языковая модель…»*), CLI автоматически нажимает «Сгенерировать повторно».
 - **Никакого обхода авторизации и шифрования:** плагин не трогает токены/Keychain, не расшифровывает `ChatInfo2.store` (читает только открытые метаданные UUID/счётчики) и не меняет файлы внутри `Gemini.app`.
@@ -54,7 +59,7 @@ gemini-app-cli status --json
 ### 3. Установить плагин в BB (из GitHub)
 
 ```bash
-bb plugin install git:https://github.com/VKirill/bb-plugin-gemini-app.git@v0.1.0
+bb plugin install git:https://github.com/VKirill/bb-plugin-gemini-app.git@v0.2.0
 ```
 
 После установки в BB откройте **Settings → Plugins → Провайдер Gemini App**, проверьте карточку хоста и выбирайте провайдер **Gemini App** (и нужную модель + уровень рассуждений) в тредах и шагах контент-завода.
@@ -65,7 +70,7 @@ bb plugin install git:https://github.com/VKirill/bb-plugin-gemini-app.git@v0.1.0
 
 - **Только macOS** (проверялся только на macOS).
 - **Одно окно = последовательная очередь:** параллельные запросы встают в очередь по `window.lock` (по умолчанию до 15 мин ожидания).
-- **Режим «Спроси» не имеет локальных инструментов файловой системы/MCP** (это текстовый/копирайтерский провайдер; для кодинга с инструментами используйте `provider-agy` / `claude-code` / `codex`).
+- **Инструменты работают через JSON Tool Loop (файловые операции в `cwd`):** `read_file`, `list_dir`, `read_skill`, `write_files` исполняются на стороне ACP-моста без запуска шелл-команд или MCP; для полнофункционального кодинга с терминалом и MCP используйте `provider-agy` / `claude-code` / `codex`.
 - **Селекторы UI:** опирается на системные `AXIdentifier` (`tab_stop_model_selector`, `send_button`, `stop_button`, `copy-button`, `sidebar_header_search`, `gemini_search_view`, `sidebar.conversation.<uuid>`), но при крупных редизайнах `Gemini.app` может потребоваться обновление.
 
 ---
