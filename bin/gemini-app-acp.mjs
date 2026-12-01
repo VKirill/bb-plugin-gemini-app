@@ -1,6 +1,10 @@
 // gemini-app-acp: Agent Client Protocol (JSON-RPC 2.0 over stdio) provider for Gemini.app (Ask mode) on macOS.
-// Drives the native `gemini-app-cli` Accessibility helper in minimized background mode with persistent BB-session -> Gemini chatId mapping,
-// cross-process serialization lock, model + reasoning effort selection, and automatic boilerplate-refusal regeneration.
+// Drives the native `gemini-app-cli` Accessibility helper in minimized background mode with:
+//   - Persistent BB-session -> Gemini chatId / robinId / searchHint / skillsMap mapping
+//   - Cross-process window serialization lock
+//   - Model (Auto / 4 Hydrogen / 4 Neon / 4 Carbon) + Reasoning effort (Low / Medium / High)
+//   - Automatic BB skill resolution (from BB <system_instructions> + local/Google Drive bb-skills fallback)
+//   - JSON Tool Loop (read_file, list_dir, read_skill, write_files) inside session cwd with lossless Markdown
 // Verified on macOS only.
 
 import { spawn } from "node:child_process";
@@ -9,14 +13,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 
 const HOME = os.homedir();
 const STATE_DIR = process.env.GEMINI_APP_STATE_DIR || path.join(HOME, ".gemini-app-bridge");
 const SESSIONS_FILE = process.env.GEMINI_APP_SESSIONS || path.join(STATE_DIR, "acp-sessions.json");
 const LOCK_FILE = process.env.GEMINI_APP_LOCK_FILE || path.join(STATE_DIR, "window.lock");
 const PROMPT_DIR = path.join(STATE_DIR, "acp-prompts");
+const GDRIVE_SKILLS_DIR =
+  process.env.GEMINI_APP_GDRIVE_SKILLS_DIR ||
+  path.join(HOME, "Library", "CloudStorage", "GoogleDrive-ki.vechkasov@gmail.com", "Мой диск", "bb-skills");
 
 function resolveCliPath() {
   if (process.env.GEMINI_APP_CLI) return process.env.GEMINI_APP_CLI;
@@ -32,14 +40,16 @@ function resolveCliPath() {
     "/opt/homebrew/bin/gemini-app-cli",
     "/usr/local/bin/gemini-app-cli",
   ];
-  return candidates.find((p) => {
-    try {
-      fs.accessSync(p, fs.constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  }) || "gemini-app-cli";
+  return (
+    candidates.find((p) => {
+      try {
+        fs.accessSync(p, fs.constants.X_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    }) || "gemini-app-cli"
+  );
 }
 
 export const MODELS = [
@@ -60,6 +70,9 @@ const DEFAULT_EFFORT_ENV = (process.env.GEMINI_APP_DEFAULT_EFFORT || "medium").t
 const DEFAULT_MODEL = MODELS.some((m) => m.value === DEFAULT_MODEL_ENV) ? DEFAULT_MODEL_ENV : MODELS[0].value;
 const DEFAULT_EFFORT = EFFORTS.some((e) => e.value === DEFAULT_EFFORT_ENV) ? DEFAULT_EFFORT_ENV : "medium";
 const FORWARD_INSTRUCTIONS = process.env.GEMINI_APP_FORWARD_INSTRUCTIONS === "1";
+const ENABLE_TOOLS = process.env.GEMINI_APP_ENABLE_TOOLS !== "0";
+const AUTO_INLINE_SKILLS = process.env.GEMINI_APP_AUTO_INLINE_SKILLS !== "0";
+const MAX_TOOL_ROUNDS = Math.max(1, Math.min(12, Number(process.env.GEMINI_APP_MAX_TOOL_ROUNDS || 6)));
 const KEEP_MINIMIZED = process.env.GEMINI_APP_KEEP_MINIMIZED !== "0";
 const TURN_TIMEOUT_S = Math.max(30, Number(process.env.GEMINI_APP_TURN_TIMEOUT || 300));
 const QUEUE_TIMEOUT_MS = Math.max(5, Number(process.env.GEMINI_APP_QUEUE_TIMEOUT || 900)) * 1000;
@@ -93,30 +106,115 @@ class AcpError extends Error {
   }
 }
 
-// ---------------------------------------------------------------- prompt & title helpers
+// ---------------------------------------------------------------- BB skills & prompt parsing
+
+/**
+ * Parses BB's `Available bb skills:` block from <system_instructions>:
+ *   - skill-name: description (SKILL.md: /abs/path/to/skill-name/SKILL.md)
+ */
+export function parseBbSkillsFromInstructions(text) {
+  const map = {};
+  if (!text) return map;
+  const re = /^-\s+([^\s:]+):\s+.*?\(SKILL\.md:\s*([^)\r\n]+)\)\s*$/gm;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const name = normalizeSkillName(m[1]);
+    const filePath = m[2].trim();
+    if (name && filePath) map[name] = filePath;
+  }
+  return map;
+}
+
+export function normalizeSkillName(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/^[$\/]+/, "")
+    .replace(/^bb-global-skills:/i, "")
+    .trim();
+}
+
+export function extractMentionedSkills(text, knownSkillNames = []) {
+  const found = new Set();
+  const str = String(text || "");
+  // Match $skill-name or /skill-name tokens (excluding paths like /Users/...)
+  for (const m of str.matchAll(/(?:^|[\s(,])\$(?:bb-global-skills:)?([a-zA-Z0-9][a-zA-Z0-9._-]{1,80})/g)) {
+    found.add(normalizeSkillName(m[1]));
+  }
+  // Also match slash commands at start of line or after space if they look like a known skill
+  const knownSet = new Set(knownSkillNames.map(normalizeSkillName));
+  for (const m of str.matchAll(/(?:^|[\s(,])\/(?:bb-global-skills:)?([a-zA-Z0-9][a-zA-Z0-9._-]{1,80})(?=[\s).,;:]|$)/g)) {
+    const name = normalizeSkillName(m[1]);
+    if (knownSet.has(name) || resolveSkillFilePath(name, {}, null)) {
+      found.add(name);
+    }
+  }
+  return [...found];
+}
+
+export function resolveSkillFilePath(skillName, skillsMap = {}, cwd = null) {
+  const clean = normalizeSkillName(skillName);
+  if (!clean || clean.includes("..") || clean.includes("/") || clean.includes("\\")) return null;
+
+  const candidates = [];
+  if (skillsMap && skillsMap[clean]) candidates.push(skillsMap[clean]);
+  if (cwd) {
+    candidates.push(path.join(cwd, ".agents", "skills", clean, "SKILL.md"));
+    candidates.push(path.join(cwd, ".bb", "skills", clean, "SKILL.md"));
+    candidates.push(path.join(cwd, "skills", clean, "SKILL.md"));
+  }
+  candidates.push(path.join(GDRIVE_SKILLS_DIR, clean, "SKILL.md"));
+  candidates.push(path.join(HOME, ".bb", "skills", clean, "SKILL.md"));
+  candidates.push(path.join(HOME, ".agents", "skills", clean, "SKILL.md"));
+  candidates.push(path.join(HOME, ".gemini", "config", "skills", clean, "SKILL.md"));
+  candidates.push(path.join(HOME, "workspace", "getbb-service", "bb-plugin-content-factory", "skills", clean, "SKILL.md"));
+
+  for (const p of candidates) {
+    try {
+      if (p && fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+    } catch {}
+  }
+  return null;
+}
 
 export function stripSystemInstructions(text) {
   if (FORWARD_INSTRUCTIONS) return text;
-  // BB prepends <system_instructions>...</system_instructions> for coding-agent harnesses.
-  // In Gemini.app Ask mode (pure text/copywriting without local tools), stripping that harness block
-  // prevents model confusion while keeping the full user/content-factory brief intact.
   const stripped = text.replace(/<system_instructions>[\s\S]*?<\/system_instructions>\s*/gi, "").trim();
   return stripped || text.trim();
 }
 
-export function renderPrompt(blocks) {
-  if (!Array.isArray(blocks)) return "";
+export function renderPromptWithMeta(blocks) {
+  if (!Array.isArray(blocks)) return { text: "", skillsFromSystem: {}, resourcePaths: [] };
   const parts = [];
+  const skillsFromSystem = {};
+  const resourcePaths = [];
+
   for (const b of blocks) {
     if (!b || typeof b !== "object") continue;
     if (b.type === "text" && typeof b.text === "string") {
+      // Extract BB skill paths before optional <system_instructions> stripping
+      Object.assign(skillsFromSystem, parseBbSkillsFromInstructions(b.text));
       parts.push(b.text);
     } else if (b.type === "resource" && b.resource && typeof b.resource.text === "string") {
       const header = b.resource.uri ? `[Context: ${b.resource.uri}]\n` : "";
       parts.push(`${header}${b.resource.text}`);
+    } else if (b.type === "resource_link" && typeof b.uri === "string") {
+      let localPath = b.uri;
+      if (localPath.startsWith("file://")) {
+        try { localPath = fileURLToPath(localPath); } catch {}
+      }
+      resourcePaths.push(localPath);
+      parts.push(`[Attached file: ${localPath}]`);
     }
   }
-  return stripSystemInstructions(parts.join("\n\n").trim());
+  return {
+    text: stripSystemInstructions(parts.join("\n\n").trim()),
+    skillsFromSystem,
+    resourcePaths,
+  };
+}
+
+export function renderPrompt(blocks) {
+  return renderPromptWithMeta(blocks).text;
 }
 
 export function extractSearchHint(windowTitle, fallbackPrompt) {
@@ -131,6 +229,167 @@ export function extractSearchHint(windowTitle, fallbackPrompt) {
     .map((l) => l.replace(/^#+\s*/, "").trim())
     .find((l) => l.length >= 6);
   return firstLine ? firstLine.slice(0, 60) : "";
+}
+
+// ---------------------------------------------------------------- JSON Tool Loop helpers
+
+export function buildToolsPreamble(cwd, availableSkillsCount) {
+  return [
+    "[BB AGENT BRIDGE — ЛОКАЛЬНЫЕ ИНСТРУМЕНТЫ]",
+    `Рабочая папка проекта (cwd): ${cwd}`,
+    "ВАЖНО: НЕ открывай редактор Canvas. Когда нужно прочитать локальные файлы/скиллы или сохранить файлы на диск, отвечай СТРОГО одним валидным блоком ```json ... ``` без текста снаружи.",
+    "",
+    "Формат 1 — если нужно сначала прочитать файлы, папки или скилл:",
+    '```json',
+    '{"tool_calls":[{"tool":"list_dir","path":"."},{"tool":"read_file","path":"relative/or/abs/path.md"},{"tool":"read_skill","name":"skill-name"}]}',
+    '```',
+    "",
+    "Формат 2 — когда нужно записать/обновить один или несколько файлов на диск (Markdown-разметка #, ##, **, |---| внутри JSON сохраняется на 100%):",
+    '```json',
+    '{"files":[{"path":"04-drafts/article.md","content":"# Заголовок\\n\\nПолный текст..."}],"summary":"Краткий итог выполненной работы для чата BB"}',
+    '```',
+    availableSkillsCount > 0
+      ? `Доступно скиллов BB в сессии: ${availableSkillsCount} (используй read_skill по имени скилла, если его текст ещё не приложен).`
+      : "",
+    "Если задача — обычный разговорный вопрос без работы с файлами, отвечай обычным текстом.",
+    "[КОНЕЦ ИНСТРУКЦИИ ИНСТРУМЕНТОВ]",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function parseBridgeJsonPayload(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return null;
+
+  // Prefer fenced ```json ... ``` block, else try whole text if it looks like a JSON object
+  const candidates = [];
+  for (const m of raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    candidates.push(m[1].trim());
+  }
+  if (raw.startsWith("{") && raw.endsWith("}")) {
+    candidates.push(raw);
+  } else {
+    const firstBrace = raw.indexOf("{");
+    const lastBrace = raw.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace && (raw.includes('"tool_calls"') || raw.includes('"files"'))) {
+      candidates.push(raw.slice(firstBrace, lastBrace + 1));
+    }
+  }
+
+  for (const c of candidates) {
+    try {
+      const obj = JSON.parse(c);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        if (Array.isArray(obj.tool_calls) || Array.isArray(obj.files)) {
+          return { ok: true, payload: obj };
+        }
+      }
+    } catch (e) {
+      if (c.includes('"tool_calls"') || c.includes('"files"')) {
+        return { ok: false, error: e.message, raw: c };
+      }
+    }
+  }
+  return null;
+}
+
+function resolveInsideCwd(cwd, targetPath) {
+  const base = fs.realpathSync(cwd);
+  const abs = path.isAbsolute(targetPath) ? path.resolve(targetPath) : path.resolve(base, targetPath);
+  const normBase = base.endsWith(path.sep) ? base : base + path.sep;
+  if (abs !== base && !abs.startsWith(normBase)) {
+    throw new Error(`Path escapes workspace cwd (${cwd}): ${targetPath}`);
+  }
+  return abs;
+}
+
+function resolveReadablePath(cwd, targetPath, skillsMap) {
+  const p = String(targetPath || "").trim();
+  if (!p) throw new Error("Empty path");
+  // Allow reading inside cwd OR inside any registered skill directory / Google Drive bb-skills
+  try {
+    return resolveInsideCwd(cwd, p);
+  } catch {
+    const abs = path.resolve(p);
+    const allowedSkillDirs = [
+      GDRIVE_SKILLS_DIR,
+      path.join(HOME, ".bb", "skills"),
+      path.join(HOME, ".agents", "skills"),
+      ...Object.values(skillsMap || {}).map((sp) => path.dirname(sp)),
+    ].filter(Boolean);
+    if (allowedSkillDirs.some((d) => abs === d || abs.startsWith(d + path.sep))) {
+      return abs;
+    }
+    throw new Error(`Read path outside workspace cwd and skill directories: ${targetPath}`);
+  }
+}
+
+export function executeReadTool(s, call) {
+  const tool = String(call?.tool || "").trim();
+  if (tool === "list_dir") {
+    const rel = String(call.path || ".");
+    const abs = resolveInsideCwd(s.cwd, rel);
+    const entries = fs.readdirSync(abs, { withFileTypes: true })
+      .filter((e) => !["node_modules", ".git"].includes(e.name))
+      .slice(0, 200)
+      .map((e) => (e.isDirectory() ? `${e.name}/` : e.name));
+    return { ok: true, title: `List ${rel}`, output: entries.join("\n") || "(empty directory)" };
+  }
+  if (tool === "read_file") {
+    const rel = String(call.path || "");
+    const abs = resolveReadablePath(s.cwd, rel, s.skillsMap);
+    const raw = fs.readFileSync(abs, "utf8");
+    const maxChars = 40000;
+    const truncated = raw.length > maxChars;
+    const body = truncated ? `${raw.slice(0, maxChars)}\n\n...[truncated ${raw.length - maxChars} chars]` : raw;
+    return { ok: true, title: `Read ${rel}`, output: body };
+  }
+  if (tool === "read_skill") {
+    const name = normalizeSkillName(call.name || call.skill || call.path || "");
+    const skillFile = resolveSkillFilePath(name, s.skillsMap, s.cwd);
+    if (!skillFile) {
+      return { ok: false, title: `Skill ${name}`, output: `Skill '${name}' not found on disk.` };
+    }
+    const relSubfile = call.file ? String(call.file).trim() : "SKILL.md";
+    const skillDir = path.dirname(skillFile);
+    const target = path.resolve(skillDir, relSubfile);
+    if (target !== skillDir && !target.startsWith(skillDir + path.sep)) {
+      return { ok: false, title: `Skill ${name}`, output: `Invalid skill subfile path: ${relSubfile}` };
+    }
+    const raw = fs.readFileSync(target, "utf8");
+    const gdriveMirror = path.join(GDRIVE_SKILLS_DIR, name, relSubfile);
+    return {
+      ok: true,
+      title: `Read skill ${name}/${relSubfile}`,
+      output: `[Skill: ${name} | Local: ${target} | GoogleDrive: ${gdriveMirror}]\n\n${raw}`,
+    };
+  }
+  return { ok: false, title: `Tool ${tool}`, output: `Unsupported tool: ${tool}` };
+}
+
+export function executeWriteFiles(s, files) {
+  const written = [];
+  for (const f of files) {
+    if (!f || typeof f.path !== "string" || typeof f.content !== "string") continue;
+    const abs = resolveInsideCwd(s.cwd, f.path);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, f.content, "utf8");
+    const rel = path.relative(fs.realpathSync(s.cwd), abs) || f.path;
+    written.push({ path: rel, absPath: abs, bytes: Buffer.byteLength(f.content, "utf8") });
+  }
+  return written;
+}
+
+function emitToolCard(sessionId, toolCallId, title, kind, status, text) {
+  update(sessionId, {
+    sessionUpdate: status === "in_progress" ? "tool_call" : "tool_call_update",
+    toolCallId,
+    title,
+    kind,
+    status,
+    ...(text ? { content: [{ type: "content", content: { type: "text", text } }] } : {}),
+  });
 }
 
 // ---------------------------------------------------------------- session persistence
@@ -157,6 +416,9 @@ function saveSession(s) {
       effort: s.effort,
       turnCount: s.turnCount || 0,
       cwd: s.cwd,
+      skillsMap: s.skillsMap || {},
+      inlinedSkills: [...(s.inlinedSkills || [])],
+      toolsPreambleSent: Boolean(s.toolsPreambleSent),
       at: Date.now(),
     };
     const keep = Object.entries(store)
@@ -212,6 +474,9 @@ function newSession(id, cwd) {
     model: DEFAULT_MODEL,
     effort: DEFAULT_EFFORT,
     turnCount: 0,
+    skillsMap: {},
+    inlinedSkills: new Set(),
+    toolsPreambleSent: false,
     active: false,
     cancelled: false,
     child: null,
@@ -265,10 +530,9 @@ async function acquireWindowLock(s) {
       return token;
     } catch (e) {
       if (e.code !== "EEXIST") throw e;
-      // Check if existing lock owner is dead or stale (> 15 min)
       try {
         const raw = JSON.parse(fs.readFileSync(LOCK_FILE, "utf8"));
-        const stale = !pidAlive(raw.pid) || (Date.now() - (raw.at || 0) > 15 * 60 * 1000);
+        const stale = !pidAlive(raw.pid) || Date.now() - (raw.at || 0) > 15 * 60 * 1000;
         if (stale) {
           fs.unlinkSync(LOCK_FILE);
           continue;
@@ -307,7 +571,9 @@ function runCli(s, args, timeoutMs) {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,
-        PATH: [process.env.PATH, "/opt/homebrew/bin", "/usr/local/bin", path.join(HOME, ".local", "bin")].filter(Boolean).join(path.delimiter),
+        PATH: [process.env.PATH, "/opt/homebrew/bin", "/usr/local/bin", path.join(HOME, ".local", "bin")]
+          .filter(Boolean)
+          .join(path.delimiter),
       },
     });
     if (s) s.child = child;
@@ -337,7 +603,12 @@ function runCli(s, args, timeoutMs) {
       } else if (code === 0) {
         resolve({ code, data: { ok: true, text: stdout.trim() }, stderr: stderr.trim() });
       } else {
-        reject(new AcpError(-32603, `gemini-app-cli exited with code ${code}: ${stderr.trim() || stdout.trim() || "no output"}`));
+        reject(
+          new AcpError(
+            -32603,
+            `gemini-app-cli exited with code ${code}: ${stderr.trim() || stdout.trim() || "no output"}`,
+          ),
+        );
       }
     });
   });
@@ -354,11 +625,84 @@ async function withPromptFile(text, fn) {
   }
 }
 
-// ---------------------------------------------------------------- turn execution
+async function sendSingleGeminiTurn(s, modelObj, promptText) {
+  const isContinuation = Boolean(s.chatId);
+  const args = [
+    "send",
+    "--model", modelObj.cliArg,
+    "--effort", s.effort,
+    "--timeout", String(TURN_TIMEOUT_S),
+    "--refusal-retries", String(REFUSAL_RETRIES),
+    "--json",
+  ];
+  if (!KEEP_MINIMIZED) args.push("--no-minimize");
+  if (isContinuation) {
+    args.push("--chat", s.chatId);
+    if (s.searchHint) args.push("--search-hint", s.searchHint);
+  } else {
+    args.push("--new-chat");
+  }
+
+  const res = await withPromptFile(promptText, (file) =>
+    runCli(s, [...args, "--prompt-file", file], (TURN_TIMEOUT_S + 30) * 1000),
+  );
+  if (s.cancelled) return null;
+
+  const data = res.data;
+  if (!data.ok) {
+    const errCode = data.error?.code || "cli_error";
+    const errMsg = data.error?.message || res.stderr || "Gemini App turn failed";
+    throw new AcpError(-32603, `Gemini App (${errCode}): ${errMsg}`);
+  }
+
+  if (data.chatId) s.chatId = data.chatId;
+  if (data.robinId) s.robinId = data.robinId;
+  if (data.windowTitle) s.windowTitle = data.windowTitle;
+  if (!s.searchHint) {
+    s.searchHint = extractSearchHint(data.windowTitle, promptText);
+  }
+  s.turnCount = Number(data.turnIndex || s.turnCount + 1);
+  saveSession(s);
+
+  return String(data.text ?? "");
+}
+
+// ---------------------------------------------------------------- turn execution (with skills + JSON tool loop)
+
+function buildAutoInlinedSkillsBlock(s, promptText) {
+  if (!AUTO_INLINE_SKILLS) return "";
+  const mentioned = extractMentionedSkills(promptText, Object.keys(s.skillsMap || {}));
+  const sections = [];
+  let budget = 24000;
+
+  for (const name of mentioned) {
+    if (s.inlinedSkills.has(name)) continue;
+    const skillPath = resolveSkillFilePath(name, s.skillsMap, s.cwd);
+    if (!skillPath) continue;
+    try {
+      const content = fs.readFileSync(skillPath, "utf8");
+      if (content.length > budget && sections.length > 0) continue;
+      const sliced = content.slice(0, budget);
+      budget -= sliced.length;
+      s.inlinedSkills.add(name);
+      const tcId = `skill-${randomUUID().slice(0, 8)}`;
+      const gdrivePath = path.join(GDRIVE_SKILLS_DIR, name, "SKILL.md");
+      emitToolCard(s.id, tcId, `Read skill ${name}`, "read", "in_progress");
+      emitToolCard(s.id, tcId, `Read skill ${name}`, "read", "completed", `${skillPath} (${sliced.length} chars)`);
+      sections.push(
+        `[BB SKILL: ${name} | Local: ${skillPath} | GoogleDrive: ${gdrivePath}]\n${sliced}\n[/BB SKILL: ${name}]`,
+      );
+    } catch {}
+  }
+  return sections.join("\n\n");
+}
 
 async function runPrompt(s, params) {
-  const text = renderPrompt(params.prompt);
-  if (!text) throw new AcpError(-32602, "empty prompt");
+  const { text: rawPrompt, skillsFromSystem } = renderPromptWithMeta(params.prompt);
+  if (Object.keys(skillsFromSystem).length > 0) {
+    s.skillsMap = { ...s.skillsMap, ...skillsFromSystem };
+  }
+  if (!rawPrompt) throw new AcpError(-32602, "empty prompt");
   if (s.active) throw new AcpError(-32000, "a prompt is already running in this session");
 
   s.active = true;
@@ -370,69 +714,158 @@ async function runPrompt(s, params) {
     if (!lockToken || s.cancelled) return { stopReason: "cancelled" };
 
     const modelObj = MODELS.find((m) => m.value === s.model) || MODELS[0];
-    const isContinuation = Boolean(s.chatId);
+    const skillsBlock = buildAutoInlinedSkillsBlock(s, rawPrompt);
+
+    const promptPieces = [];
+    if (ENABLE_TOOLS && !s.toolsPreambleSent) {
+      promptPieces.push(buildToolsPreamble(s.cwd, Object.keys(s.skillsMap || {}).length));
+      s.toolsPreambleSent = true;
+    }
+    if (skillsBlock) promptPieces.push(skillsBlock);
+    promptPieces.push(rawPrompt);
+
+    let nextMessage = promptPieces.join("\n\n");
+    let repairedOnce = false;
+
+    for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+      if (s.cancelled) return { stopReason: "cancelled" };
+
+      update(s.id, {
+        sessionUpdate: "agent_thought_chunk",
+        content: {
+          type: "text",
+          text:
+            round === 0
+              ? `Gemini App (${modelObj.name}, effort=${s.effort}): ${s.chatId ? `continuing chat ${s.chatId}` : "starting new Ask chat"}...\n`
+              : `Gemini App: sending tool results (round ${round + 1}/${MAX_TOOL_ROUNDS})...\n`,
+        },
+      });
+
+      const answer = await sendSingleGeminiTurn(s, modelObj, nextMessage);
+      if (answer === null || s.cancelled) return { stopReason: "cancelled" };
+
+      if (!ENABLE_TOOLS) {
+        if (answer) {
+          update(s.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: answer } });
+        }
+        return { stopReason: "end_turn" };
+      }
+
+      const parsed = parseBridgeJsonPayload(answer);
+
+      // Malformed JSON that looked like tool_calls/files -> 1 automatic repair turn
+      if (parsed && !parsed.ok && !repairedOnce && round + 1 < MAX_TOOL_ROUNDS) {
+        repairedOnce = true;
+        update(s.id, {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: `Gemini App: repairing malformed JSON (${parsed.error})...\n` },
+        });
+        nextMessage = `Твой предыдущий JSON не распарсился (${parsed.error}). Повтори ответ СТРОГО валидным JSON в одном блоке \`\`\`json ... \`\`\` (экранируй переносы строк как \\n и кавычки как \\").`;
+        continue;
+      }
+
+      // Plain text answer (no tool_calls and no files)
+      if (!parsed || !parsed.ok) {
+        if (answer) {
+          update(s.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: answer } });
+        }
+        return { stopReason: "end_turn" };
+      }
+
+      const payload = parsed.payload;
+
+      // 1. Handle read tool calls (read_file, list_dir, read_skill)
+      if (Array.isArray(payload.tool_calls) && payload.tool_calls.length > 0) {
+        const results = [];
+        for (const call of payload.tool_calls) {
+          const tcId = `tc-${randomUUID().slice(0, 8)}`;
+          const label = `${call.tool || "tool"} ${call.path || call.name || ""}`.trim();
+          emitToolCard(s.id, tcId, label, "read", "in_progress");
+          try {
+            const res = executeReadTool(s, call);
+            emitToolCard(s.id, tcId, res.title || label, "read", res.ok ? "completed" : "failed", res.output.slice(0, 500));
+            results.push({ tool: call.tool, target: call.path || call.name || "", ok: res.ok, content: res.output });
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            emitToolCard(s.id, tcId, label, "read", "failed", msg);
+            results.push({ tool: call.tool, target: call.path || call.name || "", ok: false, error: msg });
+          }
+        }
+        // If payload ALSO included files in the same turn, write them before looping or finishing
+        if (Array.isArray(payload.files) && payload.files.length > 0) {
+          writeFilesAndEmitCards(s, payload.files);
+        }
+        nextMessage = [
+          "[РЕЗУЛЬТАТЫ ИНСТРУМЕНТОВ]",
+          ...results.map((r) =>
+            r.ok
+              ? `=== ${r.tool}: ${r.target} ===\n${r.content}`
+              : `=== ${r.tool}: ${r.target} (ERROR) ===\n${r.error || r.content}`,
+          ),
+          "[/РЕЗУЛЬТАТЫ ИНСТРУМЕНТОВ]",
+          "Продолжай выполнение задачи. Если готовы итоговые файлы — верни их в формате JSON {\"files\":[...],\"summary\":\"...\"}.",
+        ].join("\n\n");
+        continue;
+      }
+
+      // 2. Handle final file writes
+      if (Array.isArray(payload.files) && payload.files.length > 0) {
+        const written = writeFilesAndEmitCards(s, payload.files);
+        const lines = [];
+        if (typeof payload.summary === "string" && payload.summary.trim()) {
+          lines.push(payload.summary.trim());
+        }
+        if (written.length > 0) {
+          lines.push("", "Записанные файлы:");
+          for (const w of written) {
+            lines.push(`- \`${w.path}\` (${w.bytes} байт)`);
+          }
+        }
+        update(s.id, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: lines.join("\n").trim() || "Готово." },
+        });
+        return { stopReason: "end_turn" };
+      }
+
+      // Fallback if JSON had neither tool_calls nor files
+      const fallbackText = typeof payload.summary === "string" ? payload.summary : answer;
+      if (fallbackText) {
+        update(s.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: fallbackText } });
+      }
+      return { stopReason: "end_turn" };
+    }
 
     update(s.id, {
-      sessionUpdate: "agent_thought_chunk",
-      content: {
-        type: "text",
-        text: isContinuation
-          ? `Gemini App (${modelObj.name}, effort=${s.effort}): continuing chat ${s.chatId}...\n`
-          : `Gemini App (${modelObj.name}, effort=${s.effort}): starting new Ask chat...\n`,
-      },
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: `Reached maximum tool rounds (${MAX_TOOL_ROUNDS}).` },
     });
-
-    const args = [
-      "send",
-      "--model", modelObj.cliArg,
-      "--effort", s.effort,
-      "--timeout", String(TURN_TIMEOUT_S),
-      "--refusal-retries", String(REFUSAL_RETRIES),
-      "--json",
-    ];
-    if (!KEEP_MINIMIZED) args.push("--no-minimize");
-    if (isContinuation) {
-      args.push("--chat", s.chatId);
-      if (s.searchHint) args.push("--search-hint", s.searchHint);
-    } else {
-      args.push("--new-chat");
-    }
-
-    const res = await withPromptFile(text, (file) =>
-      runCli(s, [...args, "--prompt-file", file], (TURN_TIMEOUT_S + 30) * 1000),
-    );
-
-    if (s.cancelled) return { stopReason: "cancelled" };
-
-    const data = res.data;
-    if (!data.ok) {
-      const errCode = data.error?.code || "cli_error";
-      const errMsg = data.error?.message || res.stderr || "Gemini App turn failed";
-      throw new AcpError(-32603, `Gemini App (${errCode}): ${errMsg}`);
-    }
-
-    if (data.chatId) s.chatId = data.chatId;
-    if (data.robinId) s.robinId = data.robinId;
-    if (data.windowTitle) s.windowTitle = data.windowTitle;
-    if (!s.searchHint) {
-      s.searchHint = extractSearchHint(data.windowTitle, text);
-    }
-    s.turnCount = Number(data.turnIndex || (s.turnCount + 1));
-    saveSession(s);
-
-    const answer = String(data.text ?? "");
-    if (answer) {
-      update(s.id, {
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: answer },
-      });
-    }
-
     return { stopReason: "end_turn" };
   } finally {
     releaseWindowLock(lockToken);
     s.active = false;
   }
+}
+
+function writeFilesAndEmitCards(s, files) {
+  const written = [];
+  for (const f of files) {
+    if (!f || typeof f.path !== "string" || typeof f.content !== "string") continue;
+    const tcId = `wf-${randomUUID().slice(0, 8)}`;
+    emitToolCard(s.id, tcId, `Write ${f.path}`, "edit", "in_progress");
+    try {
+      const res = executeWriteFiles(s, [f]);
+      for (const w of res) {
+        written.push(w);
+        emitToolCard(s.id, tcId, `Write ${w.path}`, "edit", "completed", `${w.absPath} (${w.bytes} bytes)`);
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      emitToolCard(s.id, tcId, `Write ${f.path}`, "edit", "failed", msg);
+      throw new AcpError(-32603, `Failed to write ${f.path}: ${msg}`);
+    }
+  }
+  return written;
 }
 
 async function cancelSession(s) {
@@ -477,6 +910,9 @@ export async function handleRequest(method, params) {
         s.model = MODELS.some((m) => m.value === saved.model) ? saved.model : s.model;
         s.effort = EFFORTS.some((e) => e.value === saved.effort) ? saved.effort : s.effort;
         s.turnCount = saved.turnCount || 0;
+        s.skillsMap = saved.skillsMap || {};
+        s.inlinedSkills = new Set(Array.isArray(saved.inlinedSkills) ? saved.inlinedSkills : []);
+        s.toolsPreambleSent = Boolean(saved.toolsPreambleSent);
       }
       return sessionState(s);
     }
@@ -538,8 +974,7 @@ function startStdioLoop() {
   process.on("SIGINT", () => process.exit(0));
 }
 
-// Run stdio server only when executed directly (not imported by tests)
-const isDirect = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+const isDirect = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isDirect) {
   startStdioLoop();
 }

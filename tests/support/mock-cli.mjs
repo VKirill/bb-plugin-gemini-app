@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Mock gemini-app-cli for deterministic ACP protocol & session-persistence tests (runs on macOS/Linux/Windows).
+// Mock gemini-app-cli for deterministic ACP protocol, skill-inlining, and JSON Tool Loop tests.
 import fs from "node:fs";
 
 const args = process.argv.slice(2);
@@ -32,29 +32,51 @@ if (cmd === "send") {
   const chat = flag("--chat");
   const hint = flag("--search-hint");
   const isNew = args.includes("--new-chat");
+  const mode = process.env.MOCK_CLI_MODE || "echo";
 
-  const delayMs = Number(process.env.MOCK_CLI_DELAY_MS || 0);
-  setTimeout(() => {
-    const chatId = chat || "c_mock_001";
-    const robinId = "c_robin_001";
-    const turnIndex = chat ? 2 : 1;
-    console.log(JSON.stringify({
-      ok: true,
-      chatId,
-      robinId,
-      switchMethod: isNew ? "new-chat" : `switched via search (gemini_search_row_${robinId})`,
-      turnIndex,
-      retriesUsed: 0,
-      promptChars: prompt.length,
-      inputAcceptedChars: prompt.length,
-      responseChars: 42,
-      readMethod: "copy-button",
-      selector: `${model} ${effort}`,
-      windowTitle: "Gemini – Черновик SEO статьи",
-      minimized: true,
-      appActive: false,
-      durationMs: 120,
-      text: `MOCK[${model}/${effort}/${isNew ? "new" : `cont:${chat}:${hint || ""}`}] ${prompt.slice(0, 80)}`,
-    }));
-  }, delayMs);
+  let text = `MOCK[${model}/${effort}/${isNew ? "new" : `cont:${chat}:${hint || ""}`}] ${prompt.slice(0, 140)}`;
+
+  if (mode === "tool-loop") {
+    if (!prompt.includes("[РЕЗУЛЬТАТЫ ИНСТРУМЕНТОВ]")) {
+      // Round 1: request read_file on brief.md and verify inlined skill arrived
+      const hasSkill = prompt.includes("[BB SKILL: cf-test-writer");
+      text = "```json\n" + JSON.stringify({
+        tool_calls: [
+          { tool: "list_dir", path: "." },
+          { tool: "read_file", path: "03-briefs/brief.md" },
+        ],
+        _seenSkill: hasSkill,
+      }) + "\n```";
+    } else {
+      // Round 2: write final Markdown file using brief content
+      const briefSeen = prompt.includes("MARKER-BRIEF-42");
+      const md = `# Статья по брифу\n\n## Раздел 1\n\nПрочитан маркер: **${briefSeen ? "MARKER-BRIEF-42" : "MISSING"}**\n\n| Колонка A | Колонка B |\n| --- | --- |\n| 1 | 2 |\n`;
+      text = "```json\n" + JSON.stringify({
+        files: [{ path: "04-drafts/article.md", content: md }],
+        summary: "Статья успешно написана и сохранена.",
+      }) + "\n```";
+    }
+  }
+
+  const chatId = chat || "c_mock_001";
+  const robinId = "c_robin_001";
+  const turnIndex = chat ? 2 : 1;
+  console.log(JSON.stringify({
+    ok: true,
+    chatId,
+    robinId,
+    switchMethod: isNew ? "new-chat" : `switched via search (gemini_search_row_${robinId})`,
+    turnIndex,
+    retriesUsed: 0,
+    promptChars: prompt.length,
+    inputAcceptedChars: prompt.length,
+    responseChars: text.length,
+    readMethod: "copy-button",
+    selector: `${model} ${effort}`,
+    windowTitle: "Gemini – Черновик SEO статьи",
+    minimized: true,
+    appActive: false,
+    durationMs: 120,
+    text,
+  }));
 }
