@@ -1,0 +1,187 @@
+import type { BbPluginApi, JsonValue, PluginSettingDescriptor } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import { hostContract, rpcContract, type HostEntry } from "./contract.js";
+
+export { rpcContract } from "./contract.js";
+
+export const GEMINI_APP_PROVIDER_ID = "gemini-app";
+export const GEMINI_APP_AGENT_COMMAND = "gemini-app-acp";
+
+export const MODEL_OPTIONS = [
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "gemini-4-carbon",
+  "gemini-auto",
+];
+
+export const EFFORT_OPTIONS = ["low", "medium", "high"];
+
+const SETTINGS = {
+  defaultModel: {
+    type: "select",
+    label: "Default model / Модель по умолчанию",
+    description:
+      "Model selected in Gemini.app Ask mode when a chat starts. Can be changed per thread or Content Factory step.",
+    options: MODEL_OPTIONS,
+    experimental_optionLabels: {
+      "gemini-4-hydrogen": "Gemini 4 Hydrogen · Ask",
+      "gemini-4-neon": "Gemini 4 Neon · Ask",
+      "gemini-4-carbon": "Gemini 4 Carbon · Ask",
+      "gemini-auto": "Gemini Auto · Ask",
+    },
+    default: "gemini-4-hydrogen",
+  },
+  defaultEffort: {
+    type: "select",
+    label: "Default reasoning level / Уровень рассуждений по умолчанию",
+    description: "Reasoning level applied for Hydrogen, Neon, and Carbon models (Low, Medium, High).",
+    options: EFFORT_OPTIONS,
+    experimental_optionLabels: {
+      low: "Low / Низкий",
+      medium: "Medium / Средний",
+      high: "High / Высокий",
+    },
+    default: "medium",
+  },
+  keepMinimized: {
+    type: "boolean",
+    label: "Keep Gemini.app minimized / Держать окно свёрнутым",
+    description:
+      "Runs prompts while Gemini.app stays minimized in the Dock without stealing focus. Briefly unminimizes in background only when switching models/effort or searching old chats, then minimizes back.",
+    default: true,
+  },
+  refusalRetries: {
+    type: "number",
+    label: "Auto-retry boilerplate refusals / Повторов при ложном отказе",
+    description:
+      "Automatically presses Regenerate if consumer Gemini returns a short boilerplate refusal stub (0 = disabled, default 1).",
+    experimental_schema: z.number().int().min(0).max(3),
+    default: 1,
+  },
+  turnTimeout: {
+    type: "number",
+    label: "Turn timeout (seconds) / Таймаут ответа (сек)",
+    description: "Maximum time to wait for Gemini.app to finish generating one response.",
+    experimental_schema: z.number().int().min(30).max(900),
+    default: 300,
+  },
+  queueTimeout: {
+    type: "number",
+    label: "Queue timeout (seconds) / Таймаут очереди (сек)",
+    description: "Maximum time a concurrent BB thread waits for the single Gemini.app window lock.",
+    experimental_schema: z.number().int().min(30).max(3600),
+    default: 900,
+  },
+  forwardInstructions: {
+    type: "boolean",
+    label: "Forward BB <system_instructions> / Передавать системные инструкции BB",
+    description:
+      "Off by default: strips BB's coding-agent harness block so Gemini.app Ask mode focuses cleanly on the actual prompt/brief (ideal for Content Factory).",
+    default: false,
+  },
+  agentCommand: {
+    type: "string",
+    label: "Agent command / Команда ACP-агента",
+    description:
+      "Command that starts gemini-app-acp on the macOS host. Override with an absolute path if ~/.local/bin is not on the BB host daemon PATH.",
+    default: GEMINI_APP_AGENT_COMMAND,
+  },
+} satisfies Record<string, PluginSettingDescriptor>;
+
+export default function plugin(bb: BbPluginApi): void {
+  const settings = bb.settings.define(SETTINGS);
+  const host = bb.hosts.experimental_client({ contract: hostContract });
+
+  const agentEnv = (v: Record<string, string | number | boolean | undefined>) => ({
+    GEMINI_APP_DEFAULT_MODEL: String(v.defaultModel ?? "gemini-4-hydrogen"),
+    GEMINI_APP_DEFAULT_EFFORT: String(v.defaultEffort ?? "medium"),
+    GEMINI_APP_KEEP_MINIMIZED: v.keepMinimized === false ? "0" : "1",
+    GEMINI_APP_REFUSAL_RETRIES: String(Math.max(0, Math.min(3, Math.floor(Number(v.refusalRetries ?? 1))))),
+    GEMINI_APP_TURN_TIMEOUT: String(Math.max(30, Math.floor(Number(v.turnTimeout ?? 300)))),
+    GEMINI_APP_QUEUE_TIMEOUT: String(Math.max(30, Math.floor(Number(v.queueTimeout ?? 900)))),
+    GEMINI_APP_FORWARD_INSTRUCTIONS: v.forwardInstructions === true ? "1" : "0",
+  });
+
+  bb.providers.register({
+    id: GEMINI_APP_PROVIDER_ID,
+    displayName: "Gemini App",
+    icon: "./icons/gemini-app.svg",
+    family: "acp",
+    strings: {
+      signInHint:
+        "macOS only (verified on macOS only): install /Applications/Gemini.app, sign in inside the app, run scripts/install.sh, and grant Accessibility to the BB host daemon.",
+      expiredHint: "Sign in again inside /Applications/Gemini.app on this Mac, then retry.",
+      installUrl: "https://gemini.google.com",
+    },
+    experimental_visibility: "installed",
+    experimental_bridgeOptions: {
+      acpLaunchSpec: { displayName: "Gemini App", command: GEMINI_APP_AGENT_COMMAND, args: [], env: {} },
+    },
+    deriveProviderOptions(ctx) {
+      const command = String(ctx.settings.agentCommand ?? "").trim() || GEMINI_APP_AGENT_COMMAND;
+      return {
+        acpLaunchSpec: {
+          displayName: "Gemini App",
+          command,
+          args: [],
+          env: {},
+        } as JsonValue,
+      };
+    },
+    models: { scope: "host" },
+    maintenance: { health: true, usage: false, installation: false },
+    capabilities: {
+      supportsServiceTier: false,
+      supportsNativeUserQuestion: false,
+      supportsManualCompaction: false,
+      supportsThreadArchive: false,
+      supportsThreadRename: false,
+      fork: "none",
+      permissionModes: ["accept-edits", "full"],
+      reasoningLevels: ["low", "medium", "high"],
+    },
+    reasoningLevels: [
+      { id: "low", label: "Low" },
+      { id: "medium", label: "Medium" },
+      { id: "high", label: "High" },
+    ],
+    composerActions: [],
+  });
+
+  bb.providers.experimental_contributeEnv(GEMINI_APP_PROVIDER_ID, async () => {
+    const env = agentEnv(await settings.get());
+    return Object.entries(env)
+      .filter(([, value]) => value !== "")
+      .map(([name, value]) => ({ name, value, reason: "Gemini App provider setting" }));
+  });
+
+  bb.rpc.register(rpcContract, {
+    async hosts({ refresh, hostId }) {
+      const listed = await bb.sdk.hosts.list();
+      const rows = listed.filter((h) => !hostId || h.id === hostId);
+      const hosts: HostEntry[] = await Promise.all(
+        rows.map(async (h): Promise<HostEntry> => {
+          const connected = h.status === "connected";
+          if (!connected) {
+            return { hostId: h.id, name: h.name || h.id, connected, status: null, error: null };
+          }
+          try {
+            const method = refresh === "models" ? "refreshModels" : "status";
+            const status = await host.call(method, {}, { hostId: h.id });
+            return { hostId: h.id, name: h.name || h.id, connected, status, error: null };
+          } catch (e) {
+            return {
+              hostId: h.id,
+              name: h.name || h.id,
+              connected,
+              status: null,
+              error: e instanceof Error ? e.message : String(e),
+            };
+          }
+        }),
+      );
+      hosts.sort((a, b) => Number(b.status?.appFound ?? false) - Number(a.status?.appFound ?? false));
+      return { hosts };
+    },
+  });
+}
