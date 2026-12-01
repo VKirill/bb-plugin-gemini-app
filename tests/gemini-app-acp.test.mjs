@@ -226,12 +226,49 @@ test("Pure helper exports work cross-platform (skills parsing, JSON parser, path
   assert.equal(parsedJson.ok, true);
   assert.equal(parsedJson.payload.files[0].path, "a.md");
 
-  // Path traversal guard
+  // Path traversal guard + skill sibling files + attached resource_link read
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-gemini-sandbox-"));
   try {
+    const cwd = path.join(tmpDir, "work");
+    const skillDir = path.join(tmpDir, "skills", "cf-demo");
+    const outsideFile = path.join(tmpDir, "brandcore", "BRANDCORE.md");
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.mkdirSync(path.join(skillDir, "references"), { recursive: true });
+    fs.mkdirSync(path.dirname(outsideFile), { recursive: true });
+    fs.writeFileSync(path.join(skillDir, "SKILL.md"), "# Router\n");
+    fs.writeFileSync(path.join(skillDir, "ORIGINAL.md"), "# Full Method\nSECRET-ORIG-1\n");
+    fs.writeFileSync(path.join(skillDir, "references", "guide.md"), "# Guide\n");
+    fs.writeFileSync(outsideFile, "# BrandCore Fact\n");
+
     assert.throws(
-      () => mod.executeWriteFiles({ cwd: tmpDir }, [{ path: "../escape.md", content: "bad" }]),
+      () => mod.executeWriteFiles({ cwd }, [{ path: "../escape.md", content: "bad" }]),
       /escapes workspace cwd/,
+    );
+
+    const siblings = mod.listSkillSiblingFiles(skillDir);
+    assert.deepEqual(siblings, ["ORIGINAL.md", "references/guide.md"]);
+
+    const sMock = {
+      cwd,
+      skillsMap: { "cf-demo": path.join(skillDir, "SKILL.md") },
+      attachedPaths: new Set([outsideFile]),
+    };
+    const skillMdRes = mod.executeReadTool(sMock, { tool: "read_skill", name: "cf-demo" });
+    assert.equal(skillMdRes.ok, true);
+    assert.match(skillMdRes.output, /ORIGINAL\.md/);
+    assert.match(skillMdRes.output, /references\/guide\.md/);
+
+    const origRes = mod.executeReadTool(sMock, { tool: "read_skill", name: "cf-demo", file: "ORIGINAL.md" });
+    assert.equal(origRes.ok, true);
+    assert.match(origRes.output, /SECRET-ORIG-1/);
+
+    const attachedRes = mod.executeReadTool(sMock, { tool: "read_file", path: outsideFile });
+    assert.equal(attachedRes.ok, true);
+    assert.match(attachedRes.output, /BrandCore Fact/);
+
+    assert.throws(
+      () => mod.executeReadTool({ cwd, skillsMap: {}, attachedPaths: new Set() }, { tool: "read_file", path: outsideFile }),
+      /outside workspace cwd/,
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
