@@ -71,6 +71,9 @@ run swiftc -O -o "$BUILD/GeminiAppBridge" "$SRC/native/gemini-app-cli.swift"
 if [ "$DRY" = 0 ]; then
   mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
   install -m 0755 "$BUILD/GeminiAppBridge" "$APP_BUNDLE/Contents/MacOS/GeminiAppBridge"
+  if [ -f "$SRC/icons/AppIcon.icns" ]; then
+    install -m 0644 "$SRC/icons/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+  fi
   cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -84,18 +87,21 @@ if [ "$DRY" = 0 ]; then
   <string>GeminiAppBridge</string>
   <key>CFBundleExecutable</key>
   <string>GeminiAppBridge</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.2</string>
+  <string>0.1.3</string>
   <key>CFBundleVersion</key>
-  <string>0.1.2</string>
+  <string>0.1.3</string>
   <key>LSUIElement</key>
   <true/>
 </dict>
 </plist>
 PLIST
   codesign --force --sign - --identifier pro.vechkasov.gemini-app-bridge "$APP_BUNDLE" >/dev/null 2>&1 || true
+  touch "$APP_BUNDLE"
 fi
 
 say "Installing CLI/ACP wrappers to $SHARE and linking into $BIN_DIR..."
