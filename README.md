@@ -41,8 +41,8 @@ cd bb-plugin-gemini-app
 ### 2. Выдать разрешение Accessibility в macOS
 
 *System Settings → Privacy & Security → Accessibility*:
-- включите ваш терминал (для ручного запуска `gemini-app-cli`);
-- включите процесс хост-демона BB (обычно `node`, найти через `ps -axo comm | grep -i node`).
+- Нажмите **`+`** и выберите в **Программы (Applications)** → **`GeminiAppBridge.app`**.
+- Так как `GeminiAppBridge.app` — полноценный `.app`-бандл (фоновый `LSUIElement=true`), macOS без проблем добавляет его через `+`, разрешение работает и для BB-демона, и для терминала, и не слетает при обновлениях Homebrew `node`.
 
 Запустите `/Applications/Gemini.app`, войдите в свой Google-аккаунт и при желании сверните окно в Dock (`⌘M`).
 

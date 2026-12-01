@@ -109,7 +109,7 @@ export default function plugin(bb: BbPluginApi): void {
     family: "acp",
     strings: {
       signInHint:
-        "macOS only (verified on macOS only): install /Applications/Gemini.app, sign in inside the app, run scripts/install.sh, and grant Accessibility to the BB host daemon.",
+        "macOS only (verified on macOS only): install /Applications/Gemini.app, sign in inside the app, run scripts/install.sh, and add /Applications/GeminiAppBridge.app in System Settings -> Privacy & Security -> Accessibility.",
       expiredHint: "Sign in again inside /Applications/Gemini.app on this Mac, then retry.",
       installUrl: "https://gemini.google.com",
     },

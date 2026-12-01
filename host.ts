@@ -109,7 +109,7 @@ async function readStatus(opts: { refreshModels?: boolean } = {}): Promise<HostS
 
     if (out.accessibility === false) {
       problems.push(
-        "Accessibility permission is not granted to the BB host daemon (System Settings > Privacy & Security > Accessibility).",
+        "Accessibility permission is not granted to GeminiAppBridge.app (System Settings > Privacy & Security > Accessibility -> '+' -> Applications -> GeminiAppBridge.app).",
       );
     } else if (out.running === false) {
       problems.push("Gemini.app is not running. Launch it once and sign in (it may stay minimized in the Dock).");
