@@ -1,0 +1,39 @@
+#!/bin/sh
+# Wrapper that launches GeminiAppBridge.app via macOS LaunchServices (-g background, -W wait, -n new instance).
+# LaunchServices attributes macOS Accessibility (TCC) directly to GeminiAppBridge.app rather than Homebrew `node`,
+# so System Settings -> Privacy & Security -> Accessibility accepts it with '+' and Homebrew Node upgrades never break it.
+set -eu
+
+APP=""
+for p in /Applications/GeminiAppBridge.app "$HOME/Applications/GeminiAppBridge.app" "$HOME/.local/share/gemini-app-bridge/GeminiAppBridge.app"; do
+  if [ -d "$p" ]; then
+    APP="$p"
+    break
+  fi
+done
+
+if [ -z "$APP" ]; then
+  echo '{"ok":false,"error":{"code":"app_bundle_missing","message":"GeminiAppBridge.app not found. Run scripts/install.sh on macOS."}}'
+  exit 127
+fi
+
+OUT="$(mktemp /tmp/gemini-app-cli-out.XXXXXX)"
+ERR="$(mktemp /tmp/gemini-app-cli-err.XXXXXX)"
+cleanup() {
+  rm -f "$OUT" "$ERR" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+/usr/bin/open -g -W -n --stdout "$OUT" --stderr "$ERR" -a "$APP" --args "$@" >/dev/null 2>&1 || true
+
+[ -s "$ERR" ] && cat "$ERR" >&2
+if [ -s "$OUT" ]; then
+  cat "$OUT"
+  if grep -q '"ok"[[:space:]]*:[[:space:]]*false' "$OUT"; then
+    exit 1
+  fi
+  exit 0
+fi
+
+echo '{"ok":false,"error":{"code":"empty_output","message":"GeminiAppBridge.app returned no output."}}'
+exit 1

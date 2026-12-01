@@ -1,19 +1,21 @@
 #!/bin/bash
-# Installs the Gemini App Accessibility CLI and ACP agent on macOS.
-# Verified on macOS only (requires /Applications/Gemini.app + Accessibility permission).
+# Installs GeminiAppBridge.app + CLI/ACP wrappers on macOS.
+# Verified on macOS only (requires /Applications/Gemini.app + Accessibility permission for GeminiAppBridge.app).
 #
-#   scripts/install.sh [--bin-dir DIR] [--dry-run] [--uninstall]
+#   scripts/install.sh [--bin-dir DIR] [--app-dir DIR] [--dry-run] [--uninstall]
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 BIN_DIR="$HOME/.local/bin"
 SHARE="$HOME/.local/share/gemini-app-bridge"
+APP_DIR="/Applications"
 DRY=0
 UNINSTALL=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
+    --app-dir) APP_DIR="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     -h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -21,47 +23,84 @@ while [ $# -gt 0 ]; do
   esac
 done
 BIN_DIR="${BIN_DIR/#\~/$HOME}"
+APP_DIR="${APP_DIR/#\~/$HOME}"
+APP_BUNDLE="$APP_DIR/GeminiAppBridge.app"
 
 say() { printf '%s\n' "$*"; }
 run() { if [ "$DRY" = 1 ]; then printf '  [dry-run] %s\n' "$*"; else "$@"; fi; }
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 if [ "$UNINSTALL" = 1 ]; then
-  say "Uninstalling gemini-app-bridge from $SHARE and $BIN_DIR"
+  say "Uninstalling gemini-app-bridge from $APP_BUNDLE, $SHARE and $BIN_DIR"
   for c in gemini-app-cli gemini-app-acp; do
     if [ -L "$BIN_DIR/$c" ] && [[ "$(readlink "$BIN_DIR/$c")" == "$SHARE"/* ]]; then
-      run /usr/bin/trash "$BIN_DIR/$c" 2>/dev/null || run rm -f "$BIN_DIR/$c"
+      run /usr/bin/trash "$BIN_DIR/$c" 2>/dev/null || true
     fi
   done
-  if [ -d "$SHARE" ]; then
-    run /usr/bin/trash "$SHARE" 2>/dev/null || run rm -rf "$SHARE"
-  fi
+  [ -d "$APP_BUNDLE" ] && run /usr/bin/trash "$APP_BUNDLE" 2>/dev/null || true
+  [ -d "$SHARE" ] && run /usr/bin/trash "$SHARE" 2>/dev/null || true
   say "Done. State in ~/.gemini-app-bridge was left intact."
   exit 0
 fi
 
 [ "$(uname -s)" = "Darwin" ] || fail "bb-plugin-gemini-app runs on macOS only (requires /Applications/Gemini.app and macOS Accessibility API)."
 
-APP=""
+GEMINI_APP=""
 for p in /Applications/Gemini.app "$HOME/Applications/Gemini.app"; do
-  [ -d "$p" ] && APP="$p" && break
+  [ -d "$p" ] && GEMINI_APP="$p" && break
 done
-[ -n "$APP" ] || fail "Gemini.app was not found in /Applications. Install Gemini.app, sign in, then re-run."
-say "Gemini.app: $APP"
+[ -n "$GEMINI_APP" ] || fail "Gemini.app was not found in /Applications. Install Gemini.app, sign in, then re-run."
+say "Gemini.app: $GEMINI_APP"
 
 command -v node >/dev/null || fail "node 20+ is required for gemini-app-acp."
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' || fail "node 20+ is required (found $(node -v))."
 command -v swiftc >/dev/null || fail "swiftc is required (install Xcode Command Line Tools: xcode-select --install)."
 
-BUILD="$(mktemp -d)"
-trap 'rm -rf "$BUILD"' EXIT
+if [ ! -w "$APP_DIR" ]; then
+  APP_DIR="$HOME/Applications"
+  APP_BUNDLE="$APP_DIR/GeminiAppBridge.app"
+fi
 
-say "Compiling native/gemini-app-cli.swift..."
-run swiftc -O -o "$BUILD/gemini-app-cli" "$SRC/native/gemini-app-cli.swift"
+BUILD="$(mktemp -d /tmp/gemini-app-bridge-build.XXXXXX)"
+cleanup() { /usr/bin/trash "$BUILD" 2>/dev/null || true; }
+trap cleanup EXIT
 
-say "Installing to $SHARE and linking into $BIN_DIR..."
+say "Compiling native/gemini-app-cli.swift into $APP_BUNDLE..."
+run swiftc -O -o "$BUILD/GeminiAppBridge" "$SRC/native/gemini-app-cli.swift"
+
+if [ "$DRY" = 0 ]; then
+  mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+  install -m 0755 "$BUILD/GeminiAppBridge" "$APP_BUNDLE/Contents/MacOS/GeminiAppBridge"
+  cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>pro.vechkasov.gemini-app-bridge</string>
+  <key>CFBundleName</key>
+  <string>GeminiAppBridge</string>
+  <key>CFBundleDisplayName</key>
+  <string>GeminiAppBridge</string>
+  <key>CFBundleExecutable</key>
+  <string>GeminiAppBridge</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.2</string>
+  <key>CFBundleVersion</key>
+  <string>0.1.2</string>
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+  codesign --force --sign - --identifier pro.vechkasov.gemini-app-bridge "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
+
+say "Installing CLI/ACP wrappers to $SHARE and linking into $BIN_DIR..."
 run mkdir -p "$SHARE" "$BIN_DIR"
-run install -m 0755 "$BUILD/gemini-app-cli" "$SHARE/gemini-app-cli"
+run install -m 0755 "$SRC/bin/gemini-app-cli" "$SHARE/gemini-app-cli"
 run install -m 0755 "$SRC/bin/gemini-app-acp" "$SHARE/gemini-app-acp"
 run install -m 0755 "$SRC/bin/gemini-app-acp.mjs" "$SHARE/gemini-app-acp.mjs"
 
@@ -75,13 +114,15 @@ done
 
 cat <<MSG
 
-Installed gemini-app-cli and gemini-app-acp into $BIN_DIR.
+Installed:
+  App bundle: $APP_BUNDLE
+  CLI / ACP:  $BIN_DIR/gemini-app-cli, $BIN_DIR/gemini-app-acp
 
 Required one-time macOS setup:
   System Settings -> Privacy & Security -> Accessibility:
-    1. Enable your terminal app (for CLI testing)
-    2. Enable the binary running BB's host daemon (e.g. node; check via: ps -axo comm | grep -i node)
+    Click '+', choose Applications -> GeminiAppBridge.app, and enable it.
+    (Because GeminiAppBridge is a real .app bundle launched via LaunchServices,
+     both BB and Terminal share its permission and Homebrew Node upgrades never break it.)
 
-Keep Gemini.app open and signed in (it can stay minimized in the Dock).
 Check status:  $BIN_DIR/gemini-app-cli status --json
 MSG
