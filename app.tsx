@@ -134,7 +134,31 @@ function GeminiAppStatus() {
   );
 }
 
+function GeminiSparkIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <defs>
+        <linearGradient id="gemini-app-spark-inline" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#1BA1E3" />
+          <stop offset="35%" stopColor="#5489D6" />
+          <stop offset="70%" stopColor="#9B72CB" />
+          <stop offset="100%" stopColor="#D96570" />
+        </linearGradient>
+      </defs>
+      <path
+        d="M12 1.5C12 7.3 7.3 12 1.5 12C7.3 12 12 16.7 12 22.5C12 16.7 16.7 12 22.5 12C16.7 12 12 7.3 12 1.5Z"
+        fill="url(#gemini-app-spark-inline)"
+      />
+    </svg>
+  );
+}
+
 export default definePluginApp((app) => {
+  app.slots.experimental_providerIcon({
+    providerKind: "agent",
+    providerId: "gemini-app",
+    icon: GeminiSparkIcon,
+  });
   app.slots.settingsSection({
     id: "gemini-app-status",
     title: "Gemini App status (macOS only)",
