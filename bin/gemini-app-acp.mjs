@@ -233,23 +233,53 @@ export function extractSearchHint(windowTitle, fallbackPrompt) {
 
 // ---------------------------------------------------------------- JSON Tool Loop helpers
 
+export function listSkillSiblingFiles(skillDir, maxFiles = 30) {
+  const results = [];
+  const allowedExt = new Set([".md", ".txt", ".json", ".yaml", ".yml"]);
+  function walk(dir, relPrefix, depth) {
+    if (depth > 3 || results.length >= maxFiles) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (results.length >= maxFiles) break;
+      if (e.name.startsWith(".") || e.name === "node_modules") continue;
+      const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
+      if (e.isDirectory()) {
+        walk(path.join(dir, e.name), rel, depth + 1);
+      } else if (e.isFile()) {
+        if (rel === "SKILL.md") continue;
+        const ext = path.extname(e.name).toLowerCase();
+        if (allowedExt.has(ext)) results.push(rel);
+      }
+    }
+  }
+  walk(skillDir, "", 0);
+  return results.sort();
+}
+
 export function buildToolsPreamble(cwd, availableSkillsCount) {
   return [
     "[BB AGENT BRIDGE — ЛОКАЛЬНЫЕ ИНСТРУМЕНТЫ]",
     `Рабочая папка проекта (cwd): ${cwd}`,
     "ВАЖНО: НЕ открывай редактор Canvas. Когда нужно прочитать локальные файлы/скиллы или сохранить файлы на диск, отвечай СТРОГО одним валидным блоком ```json ... ``` без текста снаружи.",
     "",
-    "Формат 1 — если нужно сначала прочитать файлы, папки или скилл:",
+    "Формат 1 — если нужно сначала прочитать файлы, папки или скилл (у read_skill параметр file опционален, по умолчанию SKILL.md; используй file для ORIGINAL.md, HELP.md, references/*.md):",
     '```json',
-    '{"tool_calls":[{"tool":"list_dir","path":"."},{"tool":"read_file","path":"relative/or/abs/path.md"},{"tool":"read_skill","name":"skill-name"}]}',
+    '{"tool_calls":[{"tool":"list_dir","path":"."},{"tool":"read_file","path":"relative/or/abs/path.md"},{"tool":"read_skill","name":"skill-name","file":"SKILL.md"}]}',
     '```',
     "",
     "Формат 2 — когда нужно записать/обновить один или несколько файлов на диск (Markdown-разметка #, ##, **, |---| внутри JSON сохраняется на 100%):",
     '```json',
     '{"files":[{"path":"04-drafts/article.md","content":"# Заголовок\\n\\nПолный текст..."}],"summary":"Краткий итог выполненной работы для чата BB"}',
     '```',
+    "Если задание просит вернуть в чат конкретный блок итога (например ```yaml\\nready: true\\nfile: ...\\n```), вставь его прямо внутрь поля summary.",
+    "Если задание — прайминг скиллов (просит открыть SKILL.md и ответить «ready»), сначала вызови read_skill через Формат 1 (если текст скилла ещё не приложен выше), а после получения ответь «ready».",
     availableSkillsCount > 0
-      ? `Доступно скиллов BB в сессии: ${availableSkillsCount} (используй read_skill по имени скилла, если его текст ещё не приложен).`
+      ? `Доступно скиллов BB в сессии: ${availableSkillsCount} (используй read_skill по имени скилла и при необходимости параметр file для ORIGINAL.md / references/*.md).`
       : "",
     "Если задача — обычный разговорный вопрос без работы с файлами, отвечай обычным текстом.",
     "[КОНЕЦ ИНСТРУКЦИИ ИНСТРУМЕНТОВ]",
@@ -304,14 +334,25 @@ function resolveInsideCwd(cwd, targetPath) {
   return abs;
 }
 
-function resolveReadablePath(cwd, targetPath, skillsMap) {
+function resolveReadablePath(cwd, targetPath, skillsMap, attachedPaths) {
   const p = String(targetPath || "").trim();
   if (!p) throw new Error("Empty path");
-  // Allow reading inside cwd OR inside any registered skill directory / Google Drive bb-skills
+  // Allow reading inside cwd OR explicitly attached resource_link files OR registered skill directories / Google Drive bb-skills
   try {
     return resolveInsideCwd(cwd, p);
   } catch {
     const abs = path.resolve(p);
+    if (attachedPaths && attachedPaths.size > 0) {
+      for (const ap of attachedPaths) {
+        const resolvedAttached = path.resolve(ap);
+        if (abs === resolvedAttached) return abs;
+        try {
+          if (fs.existsSync(resolvedAttached) && fs.statSync(resolvedAttached).isDirectory() && abs.startsWith(resolvedAttached + path.sep)) {
+            return abs;
+          }
+        } catch {}
+      }
+    }
     const allowedSkillDirs = [
       GDRIVE_SKILLS_DIR,
       path.join(HOME, ".bb", "skills"),
@@ -338,7 +379,7 @@ export function executeReadTool(s, call) {
   }
   if (tool === "read_file") {
     const rel = String(call.path || "");
-    const abs = resolveReadablePath(s.cwd, rel, s.skillsMap);
+    const abs = resolveReadablePath(s.cwd, rel, s.skillsMap, s.attachedPaths);
     const raw = fs.readFileSync(abs, "utf8");
     const maxChars = 40000;
     const truncated = raw.length > maxChars;
@@ -358,11 +399,18 @@ export function executeReadTool(s, call) {
       return { ok: false, title: `Skill ${name}`, output: `Invalid skill subfile path: ${relSubfile}` };
     }
     const raw = fs.readFileSync(target, "utf8");
+    const maxChars = 40000;
+    const body = raw.length > maxChars ? `${raw.slice(0, maxChars)}\n\n...[truncated ${raw.length - maxChars} chars]` : raw;
     const gdriveMirror = path.join(GDRIVE_SKILLS_DIR, name, relSubfile);
+    const siblings = relSubfile === "SKILL.md" ? listSkillSiblingFiles(skillDir) : [];
+    const siblingsHint =
+      siblings.length > 0
+        ? `\n\n[Дополнительные файлы этого скилла (открывай через {"tool":"read_skill","name":"${name}","file":"<rel>"}): ${siblings.join(", ")}]`
+        : "";
     return {
       ok: true,
       title: `Read skill ${name}/${relSubfile}`,
-      output: `[Skill: ${name} | Local: ${target} | GoogleDrive: ${gdriveMirror}]\n\n${raw}`,
+      output: `[Skill: ${name} | Local: ${target} | GoogleDrive: ${gdriveMirror}]\n\n${body}${siblingsHint}`,
     };
   }
   return { ok: false, title: `Tool ${tool}`, output: `Unsupported tool: ${tool}` };
@@ -418,6 +466,7 @@ function saveSession(s) {
       cwd: s.cwd,
       skillsMap: s.skillsMap || {},
       inlinedSkills: [...(s.inlinedSkills || [])],
+      attachedPaths: [...(s.attachedPaths || [])],
       toolsPreambleSent: Boolean(s.toolsPreambleSent),
       at: Date.now(),
     };
@@ -476,6 +525,7 @@ function newSession(id, cwd) {
     turnCount: 0,
     skillsMap: {},
     inlinedSkills: new Set(),
+    attachedPaths: new Set(),
     toolsPreambleSent: false,
     active: false,
     cancelled: false,
@@ -687,10 +737,15 @@ function buildAutoInlinedSkillsBlock(s, promptText) {
       s.inlinedSkills.add(name);
       const tcId = `skill-${randomUUID().slice(0, 8)}`;
       const gdrivePath = path.join(GDRIVE_SKILLS_DIR, name, "SKILL.md");
+      const siblings = listSkillSiblingFiles(path.dirname(skillPath));
+      const siblingsHint =
+        siblings.length > 0
+          ? `\n\n[Дополнительные файлы этого скилла (открывай через {"tool":"read_skill","name":"${name}","file":"<rel>"}): ${siblings.join(", ")}]`
+          : "";
       emitToolCard(s.id, tcId, `Read skill ${name}`, "read", "in_progress");
       emitToolCard(s.id, tcId, `Read skill ${name}`, "read", "completed", `${skillPath} (${sliced.length} chars)`);
       sections.push(
-        `[BB SKILL: ${name} | Local: ${skillPath} | GoogleDrive: ${gdrivePath}]\n${sliced}\n[/BB SKILL: ${name}]`,
+        `[BB SKILL: ${name} | Local: ${skillPath} | GoogleDrive: ${gdrivePath}]\n${sliced}${siblingsHint}\n[/BB SKILL: ${name}]`,
       );
     } catch {}
   }
@@ -698,9 +753,12 @@ function buildAutoInlinedSkillsBlock(s, promptText) {
 }
 
 async function runPrompt(s, params) {
-  const { text: rawPrompt, skillsFromSystem } = renderPromptWithMeta(params.prompt);
+  const { text: rawPrompt, skillsFromSystem, resourcePaths } = renderPromptWithMeta(params.prompt);
   if (Object.keys(skillsFromSystem).length > 0) {
     s.skillsMap = { ...s.skillsMap, ...skillsFromSystem };
+  }
+  if (Array.isArray(resourcePaths) && resourcePaths.length > 0) {
+    for (const rp of resourcePaths) s.attachedPaths.add(rp);
   }
   if (!rawPrompt) throw new AcpError(-32602, "empty prompt");
   if (s.active) throw new AcpError(-32000, "a prompt is already running in this session");
@@ -912,6 +970,7 @@ export async function handleRequest(method, params) {
         s.turnCount = saved.turnCount || 0;
         s.skillsMap = saved.skillsMap || {};
         s.inlinedSkills = new Set(Array.isArray(saved.inlinedSkills) ? saved.inlinedSkills : []);
+        s.attachedPaths = new Set(Array.isArray(saved.attachedPaths) ? saved.attachedPaths : []);
         s.toolsPreambleSent = Boolean(saved.toolsPreambleSent);
       }
       return sessionState(s);
