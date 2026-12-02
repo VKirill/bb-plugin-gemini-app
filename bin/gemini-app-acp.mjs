@@ -16,7 +16,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.3.3";
+export const VERSION = "0.3.4";
 
 const HOME = os.homedir();
 const STATE_DIR = process.env.GEMINI_APP_STATE_DIR || path.join(HOME, ".gemini-app-bridge");
@@ -1145,7 +1145,7 @@ async function withPromptFile(text, fn) {
 
 async function sendSingleGeminiTurn(s, modelObj, promptText) {
   const isContinuation = Boolean(s.chatId);
-  const args = [
+  const baseArgs = [
     "send",
     "--model", modelObj.cliArg,
     "--effort", s.effort,
@@ -1153,18 +1153,46 @@ async function sendSingleGeminiTurn(s, modelObj, promptText) {
     "--refusal-retries", String(REFUSAL_RETRIES),
     "--json",
   ];
-  if (!KEEP_MINIMIZED) args.push("--no-minimize");
-  if (isContinuation) {
-    args.push("--chat", s.chatId);
-    if (s.searchHint) args.push("--search-hint", s.searchHint);
-  } else {
-    args.push("--new-chat");
+  if (!KEEP_MINIMIZED) baseArgs.push("--no-minimize");
+
+  // Fast-path: if Gemini.app is ALREADY open on this exact session's chat windowTitle,
+  // skip --chat switching (avoids sidebar sync lag on newly created chats & saves ~2s per round).
+  let alreadyOpenOnChat = false;
+  if (isContinuation && s.windowTitle && s.windowTitle.length > 8 && !/^Gemini\s*$/i.test(s.windowTitle)) {
+    try {
+      const st = await runCli(null, ["status", "--json"], 10000);
+      if (st?.data?.ok && st.data.windowTitle === s.windowTitle) {
+        alreadyOpenOnChat = true;
+      }
+    } catch {}
   }
 
-  const res = await withPromptFile(promptText, (file) =>
-    runCli(s, [...args, "--prompt-file", file], (TURN_TIMEOUT_S + 30) * 1000),
+  const buildArgs = (overrideChatId) => {
+    const a = [...baseArgs];
+    if (isContinuation) {
+      if (!alreadyOpenOnChat) {
+        a.push("--chat", overrideChatId || s.chatId);
+        if (s.searchHint) a.push("--search-hint", s.searchHint);
+      }
+    } else {
+      a.push("--new-chat");
+    }
+    return a;
+  };
+
+  let res = await withPromptFile(promptText, (file) =>
+    runCli(s, [...buildArgs(s.chatId), "--prompt-file", file], (TURN_TIMEOUT_S + 30) * 1000),
   );
   if (s.cancelled) return null;
+
+  // Retry once with robinId if chatId failed to match in sidebar/search
+  if (!res.data?.ok && res.data?.error?.code === "chat_switch_failed" && s.robinId && s.robinId !== s.chatId) {
+    alreadyOpenOnChat = false;
+    res = await withPromptFile(promptText, (file) =>
+      runCli(s, [...buildArgs(s.robinId), "--prompt-file", file], (TURN_TIMEOUT_S + 30) * 1000),
+    );
+    if (s.cancelled) return null;
+  }
 
   const data = res.data;
   if (!data.ok) {
