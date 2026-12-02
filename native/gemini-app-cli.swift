@@ -7,7 +7,7 @@ import Foundation
 // Never modifies Gemini.app, never reads credentials/tokens, never decrypts ChatInfo2.store.
 
 let bundleId = "com.google.GeminiMacOS"
-let cliVersion = "0.1.0"
+let cliVersion = "0.3.3"
 
 // MARK: - AX Helpers
 
@@ -610,6 +610,13 @@ func isBoilerplateRefusal(_ text: String) -> Bool {
     return patterns.contains(where: { low.contains($0) })
 }
 
+func isStopButton(_ n: Node) -> Bool {
+    guard n.role == "AXButton" else { return false }
+    if n.id == "stop_button" { return true }
+    let d = n.desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return d == "остановить" || d == "stop" || d == "остановить ответ" || d == "stop response" || d == "stop generating"
+}
+
 func waitForTurnCompletion(_ win: AXUIElement, prevCopies: Int, logPath: String?, logOffset: UInt64, timeoutSecs: Double) -> Bool {
     let deadline = Date().addingTimeInterval(timeoutSecs)
     var lastText = ""
@@ -620,7 +627,7 @@ func waitForTurnCompletion(_ win: AXUIElement, prevCopies: Int, logPath: String?
         let curCopies = cur.filter { $0.id == "copy-button" }
         let curTexts = cur.filter { $0.role == "AXStaticText" && !$0.desc.isEmpty }
         let logDone = logHasCompletionSince(logPath, offset: logOffset)
-        let hasStopBtn = cur.contains { $0.id == "stop_button" || $0.desc.lowercased().contains("остановить") || $0.desc.lowercased().contains("stop") }
+        let hasStopBtn = cur.contains(where: isStopButton)
 
         if curCopies.count > prevCopies && !hasStopBtn {
             let latestDesc = curTexts.last?.desc ?? ""
@@ -837,7 +844,7 @@ case "cancel":
     let (_, axApp, win) = requireGeminiWindow(jsonOut: cfg.jsonOut)
     closeSearchOverlay(axApp)
     let cur = fastNodesOf(win)
-    if let stopBtn = cur.first(where: { $0.id == "stop_button" || $0.desc.lowercased().contains("остановить") || $0.desc.lowercased().contains("stop") }) {
+    if let stopBtn = cur.first(where: isStopButton) {
         let ok = axPress(stopBtn.el)
         if cfg.jsonOut { printJson(["ok": ok, "stopped": ok]) } else { print(ok ? "stopped" : "stop_failed") }
     } else {
@@ -898,7 +905,12 @@ case "send":
     } else if cfg.newChat {
         if let btn = fastNodesOf(win).first(where: { $0.desc == "Новый чат" || $0.desc == "New chat" }) {
             _ = axPress(btn.el)
-            Thread.sleep(forTimeInterval: 0.45)
+            // Wait up to 2s for old chat's copy-buttons to unmount so prevCopies starts cleanly at 0
+            let clearDeadline = Date().addingTimeInterval(2.0)
+            while Date() < clearDeadline {
+                Thread.sleep(forTimeInterval: 0.15)
+                if fastNodesOf(win).filter({ $0.id == "copy-button" }).isEmpty { break }
+            }
         }
         switchMethod = "new-chat"
     }
