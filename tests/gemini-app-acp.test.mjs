@@ -310,6 +310,16 @@ test("Pure helper exports work cross-platform (skills parsing, JSON parser, path
     fs.writeFileSync(path.join(cwd, "AGENTS.md"), "# Project Rules\nRULE-PROJ-99\n");
     const agentsBlock = mod.loadAgentsMdBlock(cwd);
     assert.match(agentsBlock, /RULE-PROJ-99/);
+
+    // v0.3.2: .claude/skills/ discovery & read_skill resolution (AI Factory skills like aif-review)
+    const aifReviewDir = path.join(cwd, ".claude", "skills", "aif-review");
+    fs.mkdirSync(aifReviewDir, { recursive: true });
+    fs.writeFileSync(path.join(aifReviewDir, "SKILL.md"), "# AIF Review Skill\nAIF-REV-OK\n");
+    const snapWithSkills = mod.buildProjectSnapshot(cwd);
+    assert.match(snapWithSkills, /Локальные скиллы проекта.*aif-review/);
+    const aifSkillRes = mod.executeReadTool({ cwd, skillsMap: {}, attachedPaths: new Set() }, { tool: "read_skill", name: "aif-review" });
+    assert.equal(aifSkillRes.ok, true);
+    assert.match(aifSkillRes.output, /AIF-REV-OK/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -16,7 +16,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.3.1";
+export const VERSION = "0.3.2";
 
 const HOME = os.homedir();
 const STATE_DIR = process.env.GEMINI_APP_STATE_DIR || path.join(HOME, ".gemini-app-bridge");
@@ -175,13 +175,18 @@ export function resolveSkillFilePath(skillName, skillsMap = {}, cwd = null) {
   const candidates = [];
   if (skillsMap && skillsMap[clean]) candidates.push(skillsMap[clean]);
   if (cwd) {
+    candidates.push(path.join(cwd, ".claude", "skills", clean, "SKILL.md"));
     candidates.push(path.join(cwd, ".agents", "skills", clean, "SKILL.md"));
+    candidates.push(path.join(cwd, ".gemini", "skills", clean, "SKILL.md"));
+    candidates.push(path.join(cwd, ".codex", "skills", clean, "SKILL.md"));
     candidates.push(path.join(cwd, ".bb", "skills", clean, "SKILL.md"));
     candidates.push(path.join(cwd, "skills", clean, "SKILL.md"));
   }
   candidates.push(path.join(GDRIVE_SKILLS_DIR, clean, "SKILL.md"));
   candidates.push(path.join(HOME, ".bb", "skills", clean, "SKILL.md"));
   candidates.push(path.join(HOME, ".agents", "skills", clean, "SKILL.md"));
+  candidates.push(path.join(HOME, ".claude", "skills", clean, "SKILL.md"));
+  candidates.push(path.join(HOME, ".codex", "skills", clean, "SKILL.md"));
   candidates.push(path.join(HOME, ".gemini", "config", "skills", clean, "SKILL.md"));
   candidates.push(path.join(HOME, "workspace", "getbb-service", "bb-plugin-content-factory", "skills", clean, "SKILL.md"));
 
@@ -396,6 +401,22 @@ export function buildProjectSnapshot(cwd) {
         "AI Factory обнаружен (.ai-factory.json / .ai-factory/): читай .ai-factory/skill-context/ и используй run_command для команд `bb plugin run aif-chat ...` и `bb thread ...`.",
       );
     }
+    const localSkills = new Set();
+    for (const relDir of [".claude/skills", ".agents/skills", ".gemini/skills", ".codex/skills", ".bb/skills", "skills"]) {
+      const dir = path.join(cwd, relDir);
+      try {
+        for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (e.name.startsWith(".")) continue;
+          if ((e.isDirectory() || e.isSymbolicLink()) && fs.existsSync(path.join(dir, e.name, "SKILL.md"))) {
+            localSkills.add(e.name);
+          }
+        }
+      } catch {}
+    }
+    if (localSkills.size > 0) {
+      const sorted = [...localSkills].sort();
+      lines.push(`Локальные скиллы проекта (${sorted.length}, открывай через read_skill): ${sorted.join(", ")}`);
+    }
   } catch {}
 
   try {
@@ -577,6 +598,8 @@ function resolveReadablePath(cwd, targetPath, skillsMap, attachedPaths) {
       GDRIVE_SKILLS_DIR,
       path.join(HOME, ".bb", "skills"),
       path.join(HOME, ".agents", "skills"),
+      path.join(HOME, ".claude", "skills"),
+      path.join(HOME, ".codex", "skills"),
       "/tmp",
       "/private/tmp",
       ...Object.values(skillsMap || {}).map((sp) => path.dirname(sp)),
