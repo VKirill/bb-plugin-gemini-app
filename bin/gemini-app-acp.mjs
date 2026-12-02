@@ -1,13 +1,14 @@
 // gemini-app-acp: Agent Client Protocol (JSON-RPC 2.0 over stdio) provider for Gemini.app (Ask mode) on macOS.
 // Drives the native `gemini-app-cli` Accessibility helper in minimized background mode with:
 //   - Persistent BB-session -> Gemini chatId / robinId / searchHint / skillsMap mapping
-//   - Cross-process window serialization lock
+//   - Per-turn cross-process window serialization lock (released during shell/subthread waits)
 //   - Model (Auto / 4 Hydrogen / 4 Neon / 4 Carbon) + Reasoning effort (Low / Medium / High)
-//   - Automatic BB skill resolution (from BB <system_instructions> + local/Google Drive bb-skills fallback)
-//   - JSON Tool Loop (read_file, list_dir, read_skill, write_files) inside session cwd with lossless Markdown
+//   - Native BB <system_instructions> + BB skills + Project/Git snapshot on Turn 1
+//   - Full JSON Tool Loop (list_dir, read_file, read_skill, write_files, git_diff, run_command,
+//     and native BB Bridge subthread tools: bb_spawn_agent, bb_wait_thread, bb_tell_thread, bb_list_threads, bb_thread_output)
 // Verified on macOS only.
 
-import { spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -15,16 +16,29 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 
 const HOME = os.homedir();
 const STATE_DIR = process.env.GEMINI_APP_STATE_DIR || path.join(HOME, ".gemini-app-bridge");
 const SESSIONS_FILE = process.env.GEMINI_APP_SESSIONS || path.join(STATE_DIR, "acp-sessions.json");
 const LOCK_FILE = process.env.GEMINI_APP_LOCK_FILE || path.join(STATE_DIR, "window.lock");
 const PROMPT_DIR = path.join(STATE_DIR, "acp-prompts");
-const GDRIVE_SKILLS_DIR =
-  process.env.GEMINI_APP_GDRIVE_SKILLS_DIR ||
-  path.join(HOME, "Library", "CloudStorage", "GoogleDrive-ki.vechkasov@gmail.com", "Мой диск", "bb-skills");
+const GDRIVE_ROOT = path.join(HOME, "Library", "CloudStorage", "GoogleDrive-ki.vechkasov@gmail.com", "Мой диск");
+const GDRIVE_SKILLS_DIR = process.env.GEMINI_APP_GDRIVE_SKILLS_DIR || path.join(GDRIVE_ROOT, "bb-skills");
+const EXTRA_PATH = ["/opt/homebrew/bin", "/usr/local/bin", path.join(HOME, ".local", "bin"), process.env.PATH]
+  .filter(Boolean)
+  .join(path.delimiter);
+
+function resolveBbBin() {
+  if (process.env.GEMINI_APP_BB_BIN) return process.env.GEMINI_APP_BB_BIN;
+  for (const p of ["/opt/homebrew/bin/bb", "/usr/local/bin/bb", path.join(HOME, ".local", "bin", "bb")]) {
+    try {
+      fs.accessSync(p, fs.constants.X_OK);
+      return p;
+    } catch {}
+  }
+  return "bb";
+}
 
 function resolveCliPath() {
   if (process.env.GEMINI_APP_CLI) return process.env.GEMINI_APP_CLI;
@@ -69,10 +83,12 @@ const DEFAULT_MODEL_ENV = (process.env.GEMINI_APP_DEFAULT_MODEL || "gemini-4-hyd
 const DEFAULT_EFFORT_ENV = (process.env.GEMINI_APP_DEFAULT_EFFORT || "medium").trim();
 const DEFAULT_MODEL = MODELS.some((m) => m.value === DEFAULT_MODEL_ENV) ? DEFAULT_MODEL_ENV : MODELS[0].value;
 const DEFAULT_EFFORT = EFFORTS.some((e) => e.value === DEFAULT_EFFORT_ENV) ? DEFAULT_EFFORT_ENV : "medium";
-const FORWARD_INSTRUCTIONS = process.env.GEMINI_APP_FORWARD_INSTRUCTIONS === "1";
+const FORWARD_INSTRUCTIONS = process.env.GEMINI_APP_FORWARD_INSTRUCTIONS !== "0";
 const ENABLE_TOOLS = process.env.GEMINI_APP_ENABLE_TOOLS !== "0";
+const ENABLE_SHELL = process.env.GEMINI_APP_ENABLE_SHELL !== "0";
 const AUTO_INLINE_SKILLS = process.env.GEMINI_APP_AUTO_INLINE_SKILLS !== "0";
-const MAX_TOOL_ROUNDS = Math.max(1, Math.min(12, Number(process.env.GEMINI_APP_MAX_TOOL_ROUNDS || 6)));
+const CUSTOM_PREAMBLE = (process.env.GEMINI_APP_CUSTOM_PREAMBLE || "").trim();
+const MAX_TOOL_ROUNDS = Math.max(1, Math.min(30, Number(process.env.GEMINI_APP_MAX_TOOL_ROUNDS || 16)));
 const KEEP_MINIMIZED = process.env.GEMINI_APP_KEEP_MINIMIZED !== "0";
 const TURN_TIMEOUT_S = Math.max(30, Number(process.env.GEMINI_APP_TURN_TIMEOUT || 300));
 const QUEUE_TIMEOUT_MS = Math.max(5, Number(process.env.GEMINI_APP_QUEUE_TIMEOUT || 900)) * 1000;
@@ -177,9 +193,23 @@ export function resolveSkillFilePath(skillName, skillsMap = {}, cwd = null) {
 }
 
 export function stripSystemInstructions(text) {
-  if (FORWARD_INSTRUCTIONS) return text;
-  const stripped = text.replace(/<system_instructions>[\s\S]*?<\/system_instructions>\s*/gi, "").trim();
-  return stripped || text.trim();
+  const raw = String(text || "");
+  if (FORWARD_INSTRUCTIONS) {
+    // Keep BB <system_instructions> (custom instructions, thread instructions, Available bb skills)
+    // with a generous cap so huge skill lists do not blow up the prompt box.
+    const maxSysChars = 16000;
+    return raw
+      .replace(/<system_instructions>([\s\S]*?)<\/system_instructions>/gi, (_m, inner) => {
+        const body = String(inner || "").trim();
+        if (body.length <= maxSysChars) return `<system_instructions>\n${body}\n</system_instructions>`;
+        const head = body.slice(0, 9500);
+        const tail = body.slice(-6000);
+        return `<system_instructions>\n${head}\n\n...[truncated ${body.length - 15500} chars]...\n\n${tail}\n</system_instructions>`;
+      })
+      .trim();
+  }
+  const stripped = raw.replace(/<system_instructions>[\s\S]*?<\/system_instructions>\s*/gi, "").trim();
+  return stripped || raw.trim();
 }
 
 export function renderPromptWithMeta(blocks) {
@@ -261,27 +291,149 @@ export function listSkillSiblingFiles(skillDir, maxFiles = 30) {
   return results.sort();
 }
 
+export function buildProjectSnapshot(cwd) {
+  const lines = [];
+  const bbProjectId = process.env.BB_PROJECT_ID || "";
+  const bbThreadId = process.env.BB_THREAD_ID || "";
+  const bbEnvId = process.env.BB_ENVIRONMENT_ID || "";
+  const bbServerUrl = process.env.BB_SERVER_URL || "";
+
+  lines.push(`Рабочая папка проекта (cwd): ${cwd}`);
+  if (bbProjectId || bbThreadId || bbEnvId) {
+    const meta = [
+      bbProjectId && `BB_PROJECT_ID=${bbProjectId}`,
+      bbThreadId && `BB_THREAD_ID=${bbThreadId}`,
+      bbEnvId && `BB_ENVIRONMENT_ID=${bbEnvId}`,
+      bbServerUrl && `BB_SERVER_URL=${bbServerUrl}`,
+    ].filter(Boolean);
+    lines.push(`Контекст сессии BB: ${meta.join(" · ")}`);
+  }
+
+  const wsRoot = path.join(HOME, "workspace") + path.sep;
+  if (cwd.startsWith(wsRoot)) {
+    const relWs = cwd.slice(wsRoot.length);
+    lines.push(`Зеркало на Google Диске: Мой диск/workspace/${relWs}`);
+  }
+
+  try {
+    const entries = fs
+      .readdirSync(cwd, { withFileTypes: true })
+      .filter((e) => !["node_modules", ".git", "dist", ".next", ".nuxt", ".turbo", ".DS_Store"].includes(e.name))
+      .slice(0, 40)
+      .map((e) => (e.isDirectory() ? `${e.name}/` : e.name));
+    if (entries.length > 0) {
+      lines.push(`Файлы верхнего уровня: ${entries.join(", ")}`);
+    }
+    const hasAif =
+      fs.existsSync(path.join(cwd, ".ai-factory.json")) || fs.existsSync(path.join(cwd, ".ai-factory"));
+    if (hasAif) {
+      lines.push(
+        "AI Factory обнаружен (.ai-factory.json / .ai-factory/): читай .ai-factory/skill-context/ и используй run_command для команд `bb plugin run aif-chat ...` и `bb thread ...`.",
+      );
+    }
+  } catch {}
+
+  try {
+    const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd,
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+      .toString("utf8")
+      .trim();
+    if (branch) {
+      let remote = "";
+      try {
+        remote = execFileSync("git", ["remote", "get-url", "origin"], {
+          cwd,
+          timeout: 1500,
+          stdio: ["ignore", "pipe", "ignore"],
+        })
+          .toString("utf8")
+          .trim();
+      } catch {}
+      let dirty = "";
+      try {
+        const st = execFileSync("git", ["status", "--short"], {
+          cwd,
+          timeout: 2000,
+          stdio: ["ignore", "pipe", "ignore"],
+        })
+          .toString("utf8")
+          .trim();
+        if (st) {
+          const stLines = st.split("\n");
+          dirty = ` · изменено файлов: ${stLines.length}`;
+        }
+      } catch {}
+      lines.push(`Git: ветка \`${branch}\`${remote ? ` · origin: ${remote}` : ""}${dirty}`);
+    }
+  } catch {}
+
+  return lines.join("\n");
+}
+
+export function isDestructiveCommand(cmd) {
+  const s = String(cmd || "");
+  // Block permanent rm -rf / rm -r on non-/tmp paths (enforces macOS Trash-only rule)
+  const rmRe = /(?:^|[;&|]\s*)(?:sudo\s+)?(?:\/bin\/)?rm\s+([^\n;&|]+)/g;
+  let m;
+  while ((m = rmRe.exec(s)) !== null) {
+    const args = m[1].trim().split(/\s+/).filter((a) => !a.startsWith("-"));
+    if (args.length === 0) continue;
+    const allTmp = args.every((a) => {
+      const clean = a.replace(/^['"]|['"]$/g, "");
+      return clean.startsWith("/tmp/") || clean.startsWith("/var/tmp/");
+    });
+    if (!allTmp) return true;
+  }
+  return false;
+}
+
 export function buildToolsPreamble(cwd, availableSkillsCount) {
+  const shellExamples = ENABLE_SHELL
+    ? [
+        '{"tool":"git_diff","ref":"HEAD"}',
+        '{"tool":"run_command","command":"bb status"}',
+        '{"tool":"bb_spawn_agent","provider":"agy","model":"","title":"Task worker","prompt":"..."}',
+        '{"tool":"bb_wait_thread","threadId":"thr_..."}',
+        '{"tool":"bb_tell_thread","threadId":"thr_...","message":"..."}',
+        '{"tool":"bb_list_threads"}',
+      ].join(",")
+    : "";
+
   return [
-    "[BB AGENT BRIDGE — ЛОКАЛЬНЫЕ ИНСТРУМЕНТЫ]",
-    `Рабочая папка проекта (cwd): ${cwd}`,
-    "ВАЖНО: НЕ открывай редактор Canvas. Когда нужно прочитать локальные файлы/скиллы или сохранить файлы на диск, отвечай СТРОГО одним валидным блоком ```json ... ``` без текста снаружи.",
+    "[BB AGENT BRIDGE — ЛОКАЛЬНЫЕ ИНСТРУМЕНТЫ И ОРКЕСТРАЦИЯ BB]",
+    buildProjectSnapshot(cwd),
+    "ВАЖНО: НЕ открывай редактор Canvas. Когда нужно прочитать локальные файлы/скиллы, выполнить команду, запустить субтред BB или сохранить файлы на диск, отвечай СТРОГО одним валидным блоком ```json ... ``` без текста снаружи.",
     "",
-    "Формат 1 — если нужно сначала прочитать файлы, папки или скилл (у read_skill параметр file опционален, по умолчанию SKILL.md; используй file для ORIGINAL.md, HELP.md, references/*.md):",
-    '```json',
-    '{"tool_calls":[{"tool":"list_dir","path":"."},{"tool":"read_file","path":"relative/or/abs/path.md"},{"tool":"read_skill","name":"skill-name","file":"SKILL.md"}]}',
-    '```',
+    "Формат 1 — вызов инструментов (можно комбинировать несколько вызовов и даже сразу писать файлы в одном JSON: сначала запишутся `files`, затем выполнятся `tool_calls`):",
+    "```json",
+    `{"tool_calls":[{"tool":"list_dir","path":"."},{"tool":"read_file","path":"relative/or/abs/path.md"},{"tool":"read_skill","name":"skill-name","file":"SKILL.md"}${shellExamples ? "," + shellExamples : ""}]}`,
+    "```",
+    ENABLE_SHELL
+      ? [
+          "Инструменты BB Bridge и shell:",
+          "- `run_command`: выполняет команду zsh в `cwd` (доступны `bb`, `git`, `ai-factory`, `npm`, переменные `$BB_PROJECT_ID`, `$BB_THREAD_ID`, `$BB_ENVIRONMENT_ID`, `$BB_SERVER_URL`). Для удаления файлов используй `/usr/bin/trash`, не `rm`.",
+          "- `git_diff`: read-only `git status` + `git diff` (опционально `ref`, `path`).",
+          "- `bb_spawn_agent`: создаёт нативный дочерний субтред BB (`--parent-self`) для любого провайдера (`agy`, `claude-code`, `codex`, `pi` и т.д. — используй Antigravity/Codex/Claude для кодинга и тестов, чтобы беречь их лимиты на планировании/ревью). Можно спавнить сразу несколько воркеров в одном `tool_calls`.",
+          "- `bb_wait_thread`: ждёт завершения субтреда (`threadId`, опц. `timeoutSec`) и возвращает его финальный вывод.",
+          "- `bb_tell_thread`: отправляет правки/сообщение в существующий субтред (`threadId`, `message`).",
+          "- `bb_list_threads` / `bb_thread_output`: список тредов текущего проекта BB и чтение вывода треда.",
+        ].join("\n")
+      : "",
     "",
-    "Формат 2 — когда нужно записать/обновить один или несколько файлов на диск (Markdown-разметка #, ##, **, |---| внутри JSON сохраняется на 100%):",
-    '```json',
+    "Формат 2 — итоговая запись/обновление одного или нескольких файлов на диск (Markdown-разметка #, ##, **, |---| внутри JSON сохраняется на 100%):",
+    "```json",
     '{"files":[{"path":"04-drafts/article.md","content":"# Заголовок\\n\\nПолный текст..."}],"summary":"Краткий итог выполненной работы для чата BB"}',
-    '```',
+    "```",
     "Если задание просит вернуть в чат конкретный блок итога (например ```yaml\\nready: true\\nfile: ...\\n```), вставь его прямо внутрь поля summary.",
     "Если задание — прайминг скиллов (просит открыть SKILL.md и ответить «ready»), сначала вызови read_skill через Формат 1 (если текст скилла ещё не приложен выше), а после получения ответь «ready».",
     availableSkillsCount > 0
       ? `Доступно скиллов BB в сессии: ${availableSkillsCount} (используй read_skill по имени скилла и при необходимости параметр file для ORIGINAL.md / references/*.md).`
       : "",
-    "Если задача — обычный разговорный вопрос без работы с файлами, отвечай обычным текстом.",
+    CUSTOM_PREAMBLE ? `Дополнительные правила пользователя:\n${CUSTOM_PREAMBLE}` : "",
+    "Если задача — обычный разговорный вопрос без работы с файлами и командами, отвечай обычным текстом.",
     "[КОНЕЦ ИНСТРУКЦИИ ИНСТРУМЕНТОВ]",
   ]
     .filter(Boolean)
@@ -357,6 +509,8 @@ function resolveReadablePath(cwd, targetPath, skillsMap, attachedPaths) {
       GDRIVE_SKILLS_DIR,
       path.join(HOME, ".bb", "skills"),
       path.join(HOME, ".agents", "skills"),
+      "/tmp",
+      "/private/tmp",
       ...Object.values(skillsMap || {}).map((sp) => path.dirname(sp)),
     ].filter(Boolean);
     if (allowedSkillDirs.some((d) => abs === d || abs.startsWith(d + path.sep))) {
@@ -364,6 +518,229 @@ function resolveReadablePath(cwd, targetPath, skillsMap, attachedPaths) {
     }
     throw new Error(`Read path outside workspace cwd and skill directories: ${targetPath}`);
   }
+}
+
+function runShellOrExec(s, bin, args, opts = {}) {
+  return new Promise((resolve) => {
+    const timeoutMs = Math.max(5000, Math.min(1800_000, Number(opts.timeoutSec || 180) * 1000));
+    const child = spawn(bin, args, {
+      cwd: opts.cwd || s.cwd,
+      env: { ...process.env, PATH: EXTRA_PATH, ...(opts.env || {}) },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    s.child = child;
+    let out = "";
+    let err = "";
+    let timedOut = false;
+    const cap = 48000;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill("SIGTERM"); } catch {}
+    }, timeoutMs);
+
+    child.stdout.on("data", (d) => {
+      if (out.length < cap) out += d.toString("utf8");
+    });
+    child.stderr.on("data", (d) => {
+      if (err.length < cap) err += d.toString("utf8");
+    });
+    child.on("error", (e) => {
+      clearTimeout(timer);
+      if (s.child === child) s.child = null;
+      resolve({ ok: false, code: -1, stdout: out, stderr: String(e?.message || e) });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (s.child === child) s.child = null;
+      resolve({
+        ok: !timedOut && code === 0,
+        code: code ?? -1,
+        timedOut,
+        stdout: out,
+        stderr: err,
+      });
+    });
+  });
+}
+
+function truncateToolText(text, maxChars = 24000) {
+  const str = String(text || "");
+  if (str.length <= maxChars) return str;
+  return `${str.slice(0, maxChars)}\n\n...[truncated ${str.length - maxChars} chars]`;
+}
+
+export async function executeToolAsync(s, call) {
+  const tool = String(call?.tool || "").trim();
+  if (tool === "list_dir" || tool === "read_file" || tool === "read_skill") {
+    return { ...executeReadTool(s, call), kind: "read" };
+  }
+
+  if (!ENABLE_SHELL) {
+    return { ok: false, kind: "execute", title: `Tool ${tool}`, output: "Shell and BB Bridge tools are disabled in plugin settings." };
+  }
+
+  if (tool === "git_diff") {
+    const ref = call.ref ? String(call.ref).trim() : "";
+    const targetPath = call.path ? String(call.path).trim() : "";
+    const st = await runShellOrExec(s, "git", ["status", "--short"], { timeoutSec: 15 });
+    const diffArgs = ["diff"];
+    if (ref) diffArgs.push(ref);
+    if (targetPath) diffArgs.push("--", targetPath);
+    const df = await runShellOrExec(s, "git", diffArgs, { timeoutSec: 30 });
+    const combined = [
+      "--- git status --short ---",
+      st.stdout.trim() || "(clean)",
+      "--- git diff ---",
+      df.stdout.trim() || "(no diff)",
+      df.stderr.trim() ? `--- stderr ---\n${df.stderr.trim()}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    return {
+      ok: df.ok || st.ok,
+      kind: "read",
+      title: `Git diff${ref ? ` ${ref}` : ""}${targetPath ? ` ${targetPath}` : ""}`,
+      output: truncateToolText(combined),
+    };
+  }
+
+  if (tool === "run_command") {
+    const cmd = String(call.command || call.cmd || "").trim();
+    if (!cmd) return { ok: false, kind: "execute", title: "Run command", output: "Empty command." };
+    if (isDestructiveCommand(cmd)) {
+      return {
+        ok: false,
+        kind: "execute",
+        title: `Blocked: ${cmd.slice(0, 60)}`,
+        output: "Blocked permanent deletion via `rm` on non-/tmp paths. Use `/usr/bin/trash <path>` instead.",
+      };
+    }
+    const timeoutSec = Math.max(10, Math.min(1200, Number(call.timeoutSec || call.timeout || 180)));
+    const res = await runShellOrExec(s, "/bin/zsh", ["-lc", cmd], { timeoutSec });
+    const combined = [
+      `exitCode: ${res.code}${res.timedOut ? " (TIMED OUT)" : ""}`,
+      res.stdout.trim() ? `stdout:\n${res.stdout.trim()}` : "",
+      res.stderr.trim() ? `stderr:\n${res.stderr.trim()}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    return {
+      ok: res.ok,
+      kind: "execute",
+      title: `Run: ${cmd.slice(0, 72)}`,
+      output: truncateToolText(combined),
+    };
+  }
+
+  const bbBin = resolveBbBin();
+
+  if (tool === "bb_spawn_agent") {
+    const prompt = String(call.prompt || "").trim();
+    if (!prompt) return { ok: false, kind: "execute", title: "Spawn BB agent", output: "Missing prompt for bb_spawn_agent." };
+    const provider = String(call.provider || call.providerId || "").trim();
+    const model = String(call.model || "").trim();
+    const reasoning = String(call.reasoning || call.reasoningLevel || "").trim();
+    const title = String(call.title || "").trim();
+    const permissionMode = String(call.permissionMode || "full").trim();
+    const projectId = String(call.projectId || process.env.BB_PROJECT_ID || "").trim();
+    const envId = String(call.environmentId || process.env.BB_ENVIRONMENT_ID || "").trim();
+    const parentThreadId = String(process.env.BB_THREAD_ID || "").trim();
+
+    const tmpPrompt = path.join(os.tmpdir(), `ga-bb-prompt-${randomUUID().slice(0, 8)}.txt`);
+    fs.writeFileSync(tmpPrompt, prompt, { mode: 0o600 });
+    const args = ["thread", "spawn", "--prompt-file", tmpPrompt, "--permission-mode", permissionMode, "--json"];
+    if (projectId) args.push("--project", projectId);
+    if (envId) args.push("--environment", envId);
+    if (parentThreadId) {
+      args.push("--parent-thread", parentThreadId, "--lifecycle-owner-thread", parentThreadId, "--parent-notifications", "off");
+    }
+    if (provider) args.push("--provider", provider);
+    if (model) args.push("--model", model);
+    if (reasoning) args.push("--reasoning-level", reasoning);
+    if (title) args.push("--title", title);
+
+    try {
+      const res = await runShellOrExec(s, bbBin, args, { timeoutSec: 60 });
+      const text = (res.stdout || res.stderr || "").trim();
+      return {
+        ok: res.ok,
+        kind: "execute",
+        title: `Spawn ${provider || "agent"}${title ? `: ${title.slice(0, 48)}` : ""}`,
+        output: truncateToolText(text || `exitCode=${res.code}`),
+      };
+    } finally {
+      try { fs.unlinkSync(tmpPrompt); } catch {}
+    }
+  }
+
+  if (tool === "bb_wait_thread") {
+    const threadId = String(call.threadId || call.id || "").trim();
+    if (!threadId) return { ok: false, kind: "execute", title: "Wait thread", output: "Missing threadId." };
+    const timeoutSec = Math.max(15, Math.min(1800, Number(call.timeoutSec || call.timeout || 600)));
+    const waitRes = await runShellOrExec(s, bbBin, ["thread", "wait", threadId, "--timeout", `${timeoutSec}s`, "--json"], {
+      timeoutSec: timeoutSec + 15,
+    });
+    const outRes = await runShellOrExec(s, bbBin, ["thread", "output", threadId], { timeoutSec: 30 });
+    const combined = [
+      `wait: ${(waitRes.stdout || waitRes.stderr || "").trim()}`,
+      `--- thread output (${threadId}) ---`,
+      (outRes.stdout || outRes.stderr || "(empty output)").trim(),
+    ].join("\n");
+    return {
+      ok: waitRes.ok,
+      kind: "execute",
+      title: `Wait ${threadId}`,
+      output: truncateToolText(combined),
+    };
+  }
+
+  if (tool === "bb_tell_thread") {
+    const threadId = String(call.threadId || call.id || "").trim();
+    const message = String(call.message || call.prompt || "").trim();
+    if (!threadId || !message) {
+      return { ok: false, kind: "execute", title: "Tell thread", output: "Missing threadId or message." };
+    }
+    const tmpMsg = path.join(os.tmpdir(), `ga-bb-tell-${randomUUID().slice(0, 8)}.txt`);
+    fs.writeFileSync(tmpMsg, message, { mode: 0o600 });
+    try {
+      const res = await runShellOrExec(s, bbBin, ["thread", "tell", threadId, "--message-file", tmpMsg, "--json"], { timeoutSec: 60 });
+      return {
+        ok: res.ok,
+        kind: "execute",
+        title: `Tell ${threadId}`,
+        output: truncateToolText((res.stdout || res.stderr || `exitCode=${res.code}`).trim()),
+      };
+    } finally {
+      try { fs.unlinkSync(tmpMsg); } catch {}
+    }
+  }
+
+  if (tool === "bb_thread_output") {
+    const threadId = String(call.threadId || call.id || "").trim();
+    if (!threadId) return { ok: false, kind: "read", title: "Thread output", output: "Missing threadId." };
+    const res = await runShellOrExec(s, bbBin, ["thread", "output", threadId], { timeoutSec: 30 });
+    return {
+      ok: res.ok,
+      kind: "read",
+      title: `Output ${threadId}`,
+      output: truncateToolText((res.stdout || res.stderr || "(empty)").trim()),
+    };
+  }
+
+  if (tool === "bb_list_threads") {
+    const projectId = String(call.projectId || process.env.BB_PROJECT_ID || "").trim();
+    const args = ["thread", "list", "--json"];
+    if (projectId) args.push("--project", projectId);
+    const res = await runShellOrExec(s, bbBin, args, { timeoutSec: 30 });
+    return {
+      ok: res.ok,
+      kind: "read",
+      title: "List BB threads",
+      output: truncateToolText((res.stdout || res.stderr || "[]").trim(), 12000),
+    };
+  }
+
+  return { ok: false, kind: "execute", title: `Tool ${tool}`, output: `Unsupported tool: ${tool}` };
 }
 
 export function executeReadTool(s, call) {
@@ -765,12 +1142,8 @@ async function runPrompt(s, params) {
 
   s.active = true;
   s.cancelled = false;
-  let lockToken = null;
 
   try {
-    lockToken = await acquireWindowLock(s);
-    if (!lockToken || s.cancelled) return { stopReason: "cancelled" };
-
     const modelObj = MODELS.find((m) => m.value === s.model) || MODELS[0];
     const skillsBlock = buildAutoInlinedSkillsBlock(s, rawPrompt);
 
@@ -799,7 +1172,19 @@ async function runPrompt(s, params) {
         },
       });
 
-      const answer = await sendSingleGeminiTurn(s, modelObj, nextMessage);
+      // Hold the Gemini.app window lock ONLY while talking to Gemini.app;
+      // release it immediately before executing shell/BB subthread waits so other threads are never blocked!
+      let answer = null;
+      const lockToken = await acquireWindowLock(s);
+      if (!lockToken || s.cancelled) {
+        releaseWindowLock(lockToken);
+        return { stopReason: "cancelled" };
+      }
+      try {
+        answer = await sendSingleGeminiTurn(s, modelObj, nextMessage);
+      } finally {
+        releaseWindowLock(lockToken);
+      }
       if (answer === null || s.cancelled) return { stopReason: "cancelled" };
 
       if (!ENABLE_TOOLS) {
@@ -832,26 +1217,39 @@ async function runPrompt(s, params) {
 
       const payload = parsed.payload;
 
-      // 1. Handle read tool calls (read_file, list_dir, read_skill)
+      // 1. Handle tool calls (and if `files` are also included in the same turn, write `files` FIRST
+      //    so commands/workers spawned in `tool_calls` immediately see the newly written brief/plan!)
       if (Array.isArray(payload.tool_calls) && payload.tool_calls.length > 0) {
         const results = [];
-        for (const call of payload.tool_calls) {
-          const tcId = `tc-${randomUUID().slice(0, 8)}`;
-          const label = `${call.tool || "tool"} ${call.path || call.name || ""}`.trim();
-          emitToolCard(s.id, tcId, label, "read", "in_progress");
-          try {
-            const res = executeReadTool(s, call);
-            emitToolCard(s.id, tcId, res.title || label, "read", res.ok ? "completed" : "failed", res.output.slice(0, 500));
-            results.push({ tool: call.tool, target: call.path || call.name || "", ok: res.ok, content: res.output });
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            emitToolCard(s.id, tcId, label, "read", "failed", msg);
-            results.push({ tool: call.tool, target: call.path || call.name || "", ok: false, error: msg });
+        if (Array.isArray(payload.files) && payload.files.length > 0) {
+          const preWritten = writeFilesAndEmitCards(s, payload.files);
+          if (preWritten.length > 0) {
+            results.push({
+              tool: "write_files",
+              target: preWritten.map((w) => w.path).join(", "),
+              ok: true,
+              content: preWritten.map((w) => `Wrote ${w.path} (${w.bytes} bytes)`).join("\n"),
+            });
           }
         }
-        // If payload ALSO included files in the same turn, write them before looping or finishing
-        if (Array.isArray(payload.files) && payload.files.length > 0) {
-          writeFilesAndEmitCards(s, payload.files);
+        for (const call of payload.tool_calls) {
+          if (s.cancelled) return { stopReason: "cancelled" };
+          const tcId = `tc-${randomUUID().slice(0, 8)}`;
+          const tName = String(call?.tool || "tool");
+          const label = `${tName} ${call.path || call.name || call.threadId || call.provider || (call.command ? String(call.command).slice(0, 48) : "")}`.trim();
+          const cardKind = ["list_dir", "read_file", "read_skill", "git_diff", "bb_list_threads", "bb_thread_output"].includes(tName)
+            ? "read"
+            : "execute";
+          emitToolCard(s.id, tcId, label, cardKind, "in_progress");
+          try {
+            const res = await executeToolAsync(s, call);
+            emitToolCard(s.id, tcId, res.title || label, res.kind || cardKind, res.ok ? "completed" : "failed", String(res.output || "").slice(0, 600));
+            results.push({ tool: tName, target: call.path || call.name || call.threadId || call.command || "", ok: res.ok, content: res.output });
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            emitToolCard(s.id, tcId, label, cardKind, "failed", msg);
+            results.push({ tool: tName, target: call.path || call.name || call.threadId || call.command || "", ok: false, error: msg });
+          }
         }
         nextMessage = [
           "[РЕЗУЛЬТАТЫ ИНСТРУМЕНТОВ]",
@@ -861,7 +1259,7 @@ async function runPrompt(s, params) {
               : `=== ${r.tool}: ${r.target} (ERROR) ===\n${r.error || r.content}`,
           ),
           "[/РЕЗУЛЬТАТЫ ИНСТРУМЕНТОВ]",
-          "Продолжай выполнение задачи. Если готовы итоговые файлы — верни их в формате JSON {\"files\":[...],\"summary\":\"...\"}.",
+          "Продолжай выполнение задачи. Для следующих инструментов используй Формат 1 (`tool_calls`), для записи файлов — Формат 2 (`files` + `summary`), для финального текстового отчёта без записи файлов — ответь обычным текстом.",
         ].join("\n\n");
         continue;
       }
@@ -900,7 +1298,6 @@ async function runPrompt(s, params) {
     });
     return { stopReason: "end_turn" };
   } finally {
-    releaseWindowLock(lockToken);
     s.active = false;
   }
 }

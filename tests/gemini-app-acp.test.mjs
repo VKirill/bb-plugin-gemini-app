@@ -72,6 +72,7 @@ test("ACP initialize, model/effort switching, multi-turn continuation, and sessi
   const env = {
     GEMINI_APP_STATE_DIR: tmpDir,
     GEMINI_APP_ENABLE_TOOLS: "0",
+    GEMINI_APP_FORWARD_INSTRUCTIONS: "0",
     MOCK_CLI_MODE: "echo",
   };
 
@@ -270,6 +271,26 @@ test("Pure helper exports work cross-platform (skills parsing, JSON parser, path
       () => mod.executeReadTool({ cwd, skillsMap: {}, attachedPaths: new Set() }, { tool: "read_file", path: outsideFile }),
       /outside workspace cwd/,
     );
+
+    // v0.3.0: project snapshot, destructive rm guard, run_command, and smart system_instructions
+    fs.writeFileSync(path.join(cwd, ".ai-factory.json"), '{"version":1}\n');
+    const snap = mod.buildProjectSnapshot(cwd);
+    assert.match(snap, /AI Factory обнаружен/);
+    assert.match(snap, /\.ai-factory\.json/);
+
+    assert.equal(mod.isDestructiveCommand("rm -rf ./src"), true);
+    assert.equal(mod.isDestructiveCommand("rm -f /Users/test/file.txt"), true);
+    assert.equal(mod.isDestructiveCommand("rm -rf /tmp/scratch-123"), false);
+    assert.equal(mod.isDestructiveCommand("/usr/bin/trash ./old.txt"), false);
+
+    const sExec = { cwd, skillsMap: {}, attachedPaths: new Set(), child: null };
+    const blocked = await mod.executeToolAsync(sExec, { tool: "run_command", command: "rm -rf ./src" });
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.output, /trash/i);
+
+    const ran = await mod.executeToolAsync(sExec, { tool: "run_command", command: "echo HELLO-BRIDGE-V030" });
+    assert.equal(ran.ok, true);
+    assert.match(ran.output, /HELLO-BRIDGE-V030/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

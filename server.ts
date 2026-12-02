@@ -76,7 +76,14 @@ const SETTINGS = {
     type: "boolean",
     label: "Enable file & skill Tool Loop / Инструменты файлов и скиллов",
     description:
-      "Lets Gemini.app Ask mode read project files/briefs, read BB skills (SKILL.md), and write lossless Markdown/JSON files into the session cwd via JSON tool calls.",
+      "Lets Gemini.app Ask mode read project files/briefs, read BB skills (SKILL.md + references), and write lossless Markdown/JSON files into the session cwd via JSON tool calls.",
+    default: true,
+  },
+  enableShell: {
+    type: "boolean",
+    label: "Enable BB Bridge & shell tools / BB-бридж (субтреды, git, CLI)",
+    description:
+      "Enables run_command, git_diff, and native BB subthread delegation (bb_spawn_agent, bb_wait_thread, bb_tell_thread, bb_list_threads) for AI Factory / AIF Helper and Antigravity/Codex/Claude delegation. Releases Gemini.app window lock during waits.",
     default: true,
   },
   autoInlineSkills: {
@@ -90,8 +97,22 @@ const SETTINGS = {
     type: "boolean",
     label: "Forward BB <system_instructions> / Передавать системные инструкции BB",
     description:
-      "Off by default: strips BB's coding-agent harness block so Gemini.app Ask mode focuses cleanly on the actual prompt/brief (ideal for Content Factory).",
-    default: false,
+      "On by default: forwards BB custom/thread instructions and the Available bb skills catalog (capped at 16 KB) so Gemini App behaves natively like agy or pi.",
+    default: true,
+  },
+  maxToolRounds: {
+    type: "number",
+    label: "Max tool rounds per turn / Макс. шагов инструментов за ход",
+    description: "Maximum JSON Tool Loop rounds per user message (default 16, max 30).",
+    experimental_schema: z.number().int().min(1).max(30),
+    default: 16,
+  },
+  customPreamble: {
+    type: "string",
+    label: "Custom task-mode rules / Мини-правила режима задач (опционально)",
+    description:
+      "Optional extra instructions appended to Turn 1 preamble (e.g., preferred subagent provider for code tasks or review conventions).",
+    default: "",
   },
   agentCommand: {
     type: "string",
@@ -114,8 +135,11 @@ export default function plugin(bb: BbPluginApi): void {
     GEMINI_APP_TURN_TIMEOUT: String(Math.max(30, Math.floor(Number(v.turnTimeout ?? 300)))),
     GEMINI_APP_QUEUE_TIMEOUT: String(Math.max(30, Math.floor(Number(v.queueTimeout ?? 900)))),
     GEMINI_APP_ENABLE_TOOLS: v.enableTools === false ? "0" : "1",
+    GEMINI_APP_ENABLE_SHELL: v.enableShell === false ? "0" : "1",
     GEMINI_APP_AUTO_INLINE_SKILLS: v.autoInlineSkills === false ? "0" : "1",
-    GEMINI_APP_FORWARD_INSTRUCTIONS: v.forwardInstructions === true ? "1" : "0",
+    GEMINI_APP_FORWARD_INSTRUCTIONS: v.forwardInstructions === false ? "0" : "1",
+    GEMINI_APP_MAX_TOOL_ROUNDS: String(Math.max(1, Math.min(30, Math.floor(Number(v.maxToolRounds ?? 16))))),
+    GEMINI_APP_CUSTOM_PREAMBLE: String(v.customPreamble ?? "").trim(),
   });
 
   bb.providers.register({
