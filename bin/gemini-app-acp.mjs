@@ -16,7 +16,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.3.1";
 
 const HOME = os.homedir();
 const STATE_DIR = process.env.GEMINI_APP_STATE_DIR || path.join(HOME, ".gemini-app-bridge");
@@ -84,6 +84,7 @@ const DEFAULT_EFFORT_ENV = (process.env.GEMINI_APP_DEFAULT_EFFORT || "medium").t
 const DEFAULT_MODEL = MODELS.some((m) => m.value === DEFAULT_MODEL_ENV) ? DEFAULT_MODEL_ENV : MODELS[0].value;
 const DEFAULT_EFFORT = EFFORTS.some((e) => e.value === DEFAULT_EFFORT_ENV) ? DEFAULT_EFFORT_ENV : "medium";
 const FORWARD_INSTRUCTIONS = process.env.GEMINI_APP_FORWARD_INSTRUCTIONS !== "0";
+const LOAD_AGENTS_MD = process.env.GEMINI_APP_LOAD_AGENTS_MD !== "0";
 const ENABLE_TOOLS = process.env.GEMINI_APP_ENABLE_TOOLS !== "0";
 const ENABLE_SHELL = process.env.GEMINI_APP_ENABLE_SHELL !== "0";
 const AUTO_INLINE_SKILLS = process.env.GEMINI_APP_AUTO_INLINE_SKILLS !== "0";
@@ -192,24 +193,88 @@ export function resolveSkillFilePath(skillName, skillsMap = {}, cwd = null) {
   return null;
 }
 
+export function compactSkillsCatalogInInstructions(body) {
+  const marker = "Available bb skills:";
+  const idx = body.indexOf(marker);
+  if (idx < 0) return body;
+  const before = body.slice(0, idx);
+  const rest = body.slice(idx + marker.length);
+  const lines = rest.split(/\r?\n/);
+  const names = [];
+  let endLine = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const m = /^-\s+([^\s:]+):\s+.*?\(SKILL\.md:\s*[^)\r\n]+\)\s*$/.exec(line);
+    if (m) {
+      names.push(normalizeSkillName(m[1]));
+      endLine = i + 1;
+    } else if (line.trim() === "" && names.length === 0) {
+      endLine = i + 1;
+    } else if (names.length > 0) {
+      break;
+    }
+  }
+  if (names.length === 0) return body;
+  const after = lines.slice(endLine).join("\n");
+  const compact = `Available bb skills (${names.length}, open via read_skill when needed): ${names.join(", ")}`;
+  return `${before}${compact}${after ? "\n" + after : ""}`;
+}
+
 export function stripSystemInstructions(text) {
   const raw = String(text || "");
   if (FORWARD_INSTRUCTIONS) {
-    // Keep BB <system_instructions> (custom instructions, thread instructions, Available bb skills)
-    // with a generous cap so huge skill lists do not blow up the prompt box.
-    const maxSysChars = 16000;
+    // Keep BB <system_instructions> intact (BB harness, custom-instructions, thread-instructions),
+    // compacting the verbose `Available bb skills:` catalog into a 1-line index (full paths are already in s.skillsMap).
+    const maxSysChars = 48000;
     return raw
       .replace(/<system_instructions>([\s\S]*?)<\/system_instructions>/gi, (_m, inner) => {
-        const body = String(inner || "").trim();
+        const body = compactSkillsCatalogInInstructions(String(inner || "").trim());
         if (body.length <= maxSysChars) return `<system_instructions>\n${body}\n</system_instructions>`;
-        const head = body.slice(0, 9500);
-        const tail = body.slice(-6000);
-        return `<system_instructions>\n${head}\n\n...[truncated ${body.length - 15500} chars]...\n\n${tail}\n</system_instructions>`;
+        const head = body.slice(0, 28000);
+        const tail = body.slice(-19000);
+        return `<system_instructions>\n${head}\n\n...[truncated ${body.length - 47000} chars]...\n\n${tail}\n</system_instructions>`;
       })
       .trim();
   }
   const stripped = raw.replace(/<system_instructions>[\s\S]*?<\/system_instructions>\s*/gi, "").trim();
   return stripped || raw.trim();
+}
+
+export function loadAgentsMdBlock(cwd) {
+  if (!LOAD_AGENTS_MD) return "";
+  const seen = new Set();
+  const blocks = [];
+
+  function tryLoad(filePath, tag, maxChars) {
+    if (!filePath) return;
+    let real;
+    try {
+      real = fs.realpathSync(filePath);
+    } catch {
+      return;
+    }
+    if (seen.has(real)) return;
+    seen.add(real);
+    try {
+      const raw = fs.readFileSync(real, "utf8").trim();
+      if (!raw) return;
+      const body = raw.length <= maxChars ? raw : `${raw.slice(0, maxChars)}\n\n...[truncated ${raw.length - maxChars} chars]`;
+      blocks.push(`<${tag} path="${real}">\n${body}\n</${tag}>`);
+    } catch {}
+  }
+
+  // 1. Global user rules (~/AGENTS.md)
+  tryLoad(path.join(HOME, "AGENTS.md"), "global_agents_md", 16000);
+
+  // 2. Project / section rules (<cwd>/AGENTS.md or fallback <cwd>/CLAUDE.md)
+  if (cwd) {
+    const projAgents = path.join(cwd, "AGENTS.md");
+    const projClaude = path.join(cwd, "CLAUDE.md");
+    if (fs.existsSync(projAgents)) tryLoad(projAgents, "project_agents_md", 16000);
+    else if (fs.existsSync(projClaude)) tryLoad(projClaude, "project_agents_md", 16000);
+  }
+
+  return blocks.join("\n\n");
 }
 
 export function renderPromptWithMeta(blocks) {
@@ -504,6 +569,9 @@ function resolveReadablePath(cwd, targetPath, skillsMap, attachedPaths) {
           }
         } catch {}
       }
+    }
+    if (abs === path.join(HOME, "AGENTS.md") || abs === path.join(HOME, "CLAUDE.md")) {
+      return abs;
     }
     const allowedSkillDirs = [
       GDRIVE_SKILLS_DIR,
@@ -1150,6 +1218,8 @@ async function runPrompt(s, params) {
     const promptPieces = [];
     if (ENABLE_TOOLS && !s.toolsPreambleSent) {
       promptPieces.push(buildToolsPreamble(s.cwd, Object.keys(s.skillsMap || {}).length));
+      const agentsBlock = loadAgentsMdBlock(s.cwd);
+      if (agentsBlock) promptPieces.push(agentsBlock);
       s.toolsPreambleSent = true;
     }
     if (skillsBlock) promptPieces.push(skillsBlock);
