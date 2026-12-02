@@ -97,7 +97,14 @@ const SETTINGS = {
     type: "boolean",
     label: "Forward BB <system_instructions> / Передавать системные инструкции BB",
     description:
-      "On by default: forwards BB custom/thread instructions and the Available bb skills catalog (capped at 16 KB) so Gemini App behaves natively like agy or pi.",
+      "On by default: forwards BB custom/thread instructions and a compact 1-line index of Available bb skills (opening SKILL.md on demand via read_skill) so Gemini App stays lean and fast.",
+    default: true,
+  },
+  loadAgentsMd: {
+    type: "boolean",
+    label: "Auto-load AGENTS.md / Автозагрузка AGENTS.md",
+    description:
+      "Automatically injects ~/AGENTS.md and <cwd>/AGENTS.md (or CLAUDE.md) on Turn 1, matching agy / codex / pi behavior.",
     default: true,
   },
   maxToolRounds: {
@@ -138,6 +145,7 @@ export default function plugin(bb: BbPluginApi): void {
     GEMINI_APP_ENABLE_SHELL: v.enableShell === false ? "0" : "1",
     GEMINI_APP_AUTO_INLINE_SKILLS: v.autoInlineSkills === false ? "0" : "1",
     GEMINI_APP_FORWARD_INSTRUCTIONS: v.forwardInstructions === false ? "0" : "1",
+    GEMINI_APP_LOAD_AGENTS_MD: v.loadAgentsMd === false ? "0" : "1",
     GEMINI_APP_MAX_TOOL_ROUNDS: String(Math.max(1, Math.min(30, Math.floor(Number(v.maxToolRounds ?? 16))))),
     GEMINI_APP_CUSTOM_PREAMBLE: String(v.customPreamble ?? "").trim(),
   });

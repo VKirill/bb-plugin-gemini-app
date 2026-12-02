@@ -291,6 +291,25 @@ test("Pure helper exports work cross-platform (skills parsing, JSON parser, path
     const ran = await mod.executeToolAsync(sExec, { tool: "run_command", command: "echo HELLO-BRIDGE-V030" });
     assert.equal(ran.ok, true);
     assert.match(ran.output, /HELLO-BRIDGE-V030/);
+
+    // v0.3.1: compact skills catalog in <system_instructions> + loadAgentsMdBlock
+    const verboseSys = [
+      "Header rule",
+      "Available bb skills:",
+      "- alpha-skill: Very long verbose description about alpha (SKILL.md: /tmp/a/SKILL.md)",
+      "- beta-skill: Another long description about beta (SKILL.md: /tmp/b/SKILL.md)",
+      "",
+      "Footer rule",
+    ].join("\n");
+    const compacted = mod.compactSkillsCatalogInInstructions(verboseSys);
+    assert.match(compacted, /Available bb skills \(2, open via read_skill when needed\): alpha-skill, beta-skill/);
+    assert.match(compacted, /Header rule/);
+    assert.match(compacted, /Footer rule/);
+    assert.doesNotMatch(compacted, /Very long verbose description/);
+
+    fs.writeFileSync(path.join(cwd, "AGENTS.md"), "# Project Rules\nRULE-PROJ-99\n");
+    const agentsBlock = mod.loadAgentsMdBlock(cwd);
+    assert.match(agentsBlock, /RULE-PROJ-99/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
