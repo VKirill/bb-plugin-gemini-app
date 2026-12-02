@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-gemini-app",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Gemini.app (Ask mode) as a BB provider on macOS via Accessibility bridge and ACP. Verified on macOS only.",
   "keywords": [
     "bb",
