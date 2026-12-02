@@ -16,7 +16,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.3.2";
+export const VERSION = "0.3.3";
 
 const HOME = os.homedir();
 const STATE_DIR = process.env.GEMINI_APP_STATE_DIR || path.join(HOME, ".gemini-app-bridge");
