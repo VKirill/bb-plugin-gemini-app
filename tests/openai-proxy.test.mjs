@@ -3,13 +3,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MOCK_CLI = path.join(ROOT, "tests", "support", "mock-cli.mjs");
 
 test("OpenAI proxy helpers: compact tools contract, tool_calls parsing, and stateful prefix matching", async () => {
-  const mod = await import(path.join(ROOT, "bin", "gemini-app-openai-proxy.mjs"));
+  const mod = await import(pathToFileURL(path.join(ROOT, "bin", "gemini-app-openai-proxy.mjs")).href);
 
   assert.equal(mod.resolveModelSpec("gemini-app/gemini-4-neon:high").cliArg, "neon");
   assert.equal(mod.resolveEffort({ model: "gemini-4-neon:high" }), "high");

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
@@ -242,7 +242,7 @@ test("JSON Tool Loop: parses BB skill path from <system_instructions>, reads bri
 });
 
 test("Pure helper exports work cross-platform (skills parsing, JSON parser, path sandbox)", async () => {
-  const mod = await import(path.join(ROOT, "bin", "gemini-app-acp.mjs"));
+  const mod = await import(pathToFileURL(path.join(ROOT, "bin", "gemini-app-acp.mjs")).href);
   assert.deepEqual(
     mod.MODELS.map((m) => m.value),
     ["gemini-auto", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-neon"],
