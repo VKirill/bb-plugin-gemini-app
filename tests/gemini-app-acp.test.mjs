@@ -273,7 +273,11 @@ test("Pure helper exports work cross-platform (skills parsing, JSON parser, path
   assert.equal(parsedJson.payload.files[0].path, "a.md");
 
   // Path traversal guard + skill sibling files + attached resource_link read
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-gemini-sandbox-"));
+  // The read sandbox whitelists /tmp (skill scratch dirs), so the "outside cwd" fixture must not
+  // live there: on Linux the default os.tmpdir() is /tmp, so fall back to the repo dir instead.
+  const realTmp = fs.realpathSync(os.tmpdir());
+  const tmpIsWhitelisted = ["/tmp", "/private/tmp"].some((d) => realTmp === d || realTmp.startsWith(d + path.sep));
+  const tmpDir = fs.mkdtempSync(path.join(tmpIsWhitelisted ? ROOT : os.tmpdir(), "bb-gemini-sandbox-"));
   try {
     const cwd = path.join(tmpDir, "work");
     const skillDir = path.join(tmpDir, "skills", "cf-demo");
@@ -332,6 +336,15 @@ test("Pure helper exports work cross-platform (skills parsing, JSON parser, path
     const blocked = await mod.executeToolAsync(sExec, { tool: "run_command", command: "rm -rf ./src" });
     assert.equal(blocked.ok, false);
     assert.match(blocked.output, /trash/i);
+
+    const winShell = mod.resolveShellInvocation("echo hi", "win32");
+    assert.deepEqual(winShell.args, ["/d", "/s", "/c", '"echo hi"']);
+    assert.equal(winShell.windowsVerbatimArguments, true);
+    const posixShell = mod.resolveShellInvocation("echo hi", "linux");
+    assert.match(posixShell.bin, /^\/(usr\/)?bin\/(zsh|sh)$/);
+    assert.equal(posixShell.args.at(-1), "echo hi");
+    const winEnv = mod.buildChildEnv({}, "win32");
+    assert.deepEqual(Object.keys(winEnv).filter((k) => k.toUpperCase() === "PATH"), ["PATH"]);
 
     const ran = await mod.executeToolAsync(sExec, { tool: "run_command", command: "echo HELLO-BRIDGE-V030" });
     assert.equal(ran.ok, true);

@@ -16,7 +16,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.3.6";
+export const VERSION = "0.3.7";
 
 const HOME = os.homedir();
 const STATE_DIR = process.env.GEMINI_APP_STATE_DIR || path.join(HOME, ".gemini-app-bridge");
@@ -676,13 +676,46 @@ function resolveReadablePath(cwd, targetPath, skillsMap, attachedPaths) {
   }
 }
 
+// Shell used by the `run_command` tool. macOS keeps the login zsh (user PATH, aliases);
+// other POSIX hosts fall back to /bin/sh when zsh is absent; Windows goes through cmd.exe
+// with the same verbatim quoting Node uses for `shell: true`.
+export function resolveShellInvocation(cmd, platform = process.platform) {
+  if (platform === "win32") {
+    return {
+      bin: process.env.ComSpec || "cmd.exe",
+      args: ["/d", "/s", "/c", `"${cmd}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  for (const zsh of ["/bin/zsh", "/usr/bin/zsh"]) {
+    try {
+      fs.accessSync(zsh, fs.constants.X_OK);
+      return { bin: zsh, args: ["-lc", cmd] };
+    } catch {}
+  }
+  return { bin: "/bin/sh", args: ["-c", cmd] };
+}
+
+// Child env with the extended PATH. On Windows env keys are case-insensitive, so drop
+// every existing PATH spelling (usually `Path`) to avoid duplicate keys in the child.
+export function buildChildEnv(extra = {}, platform = process.platform) {
+  const env = { ...process.env };
+  if (platform === "win32") {
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === "PATH") delete env[key];
+    }
+  }
+  return { ...env, PATH: EXTRA_PATH, ...extra };
+}
+
 function runShellOrExec(s, bin, args, opts = {}) {
   return new Promise((resolve) => {
     const timeoutMs = Math.max(5000, Math.min(1800_000, Number(opts.timeoutSec || 180) * 1000));
     const child = spawn(bin, args, {
       cwd: opts.cwd || s.cwd,
-      env: { ...process.env, PATH: EXTRA_PATH, ...(opts.env || {}) },
+      env: buildChildEnv(opts.env || {}),
       stdio: ["ignore", "pipe", "pipe"],
+      windowsVerbatimArguments: Boolean(opts.windowsVerbatimArguments),
     });
     s.child = child;
     let out = "";
@@ -772,7 +805,11 @@ export async function executeToolAsync(s, call) {
       };
     }
     const timeoutSec = Math.max(10, Math.min(1200, Number(call.timeoutSec || call.timeout || 180)));
-    const res = await runShellOrExec(s, "/bin/zsh", ["-lc", cmd], { timeoutSec });
+    const shell = resolveShellInvocation(cmd);
+    const res = await runShellOrExec(s, shell.bin, shell.args, {
+      timeoutSec,
+      windowsVerbatimArguments: shell.windowsVerbatimArguments,
+    });
     const combined = [
       `exitCode: ${res.code}${res.timedOut ? " (TIMED OUT)" : ""}`,
       res.stdout.trim() ? `stdout:\n${res.stdout.trim()}` : "",
