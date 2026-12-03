@@ -186,12 +186,17 @@ export default function plugin(bb: BbPluginApi): void {
     },
     deriveProviderOptions(ctx) {
       const command = String(ctx.settings.agentCommand ?? "").trim() || GEMINI_APP_AGENT_COMMAND;
+      const env = Object.fromEntries(
+        Object.entries(agentEnv(ctx.settings as Record<string, string | number | boolean | undefined>)).filter(
+          ([, value]) => value !== "",
+        ),
+      );
       return {
         acpLaunchSpec: {
           displayName: "Gemini App",
           command,
           args: [],
-          env: {},
+          env,
         } as JsonValue,
       };
     },

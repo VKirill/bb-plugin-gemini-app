@@ -16,7 +16,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.3.5";
+export const VERSION = "0.3.6";
 
 const HOME = os.homedir();
 const STATE_DIR = process.env.GEMINI_APP_STATE_DIR || path.join(HOME, ".gemini-app-bridge");
@@ -504,6 +504,9 @@ export function buildToolsPreamble(cwd, availableSkillsCount, options = {}) {
       `У тебя подключён нативный MCP-коннектор "${mcpConnector}". Для всех действий с файлами, Git, BB, MetaMCP и поиском по коду вызывай ЕГО ИНСТРУМЕНТЫ НАТИВНО (можно параллельно в одном ходе), НЕ пиши JSON-блоки вручную и НЕ открывай Canvas:`,
       "- BB Hub: `bb_projects`, `bb_threads`, `bb_agent` (spawn/tell/wait/stop дочерних тредов `agy`/`codex`/`claude-code`/`pi`).",
       "- Файлы и команды Mac mini: `ws_list_dir`, `ws_read_file` (вкл. `skillName` и `listSkills=true`), `ws_write_file`, `ws_git`, `ws_run_command` (используй `/usr/bin/trash`, не `rm`).",
+      cwd
+        ? `- ВАЖНО про пути файлов: всегда передавай в \`ws_list_dir\`, \`ws_read_file\`, \`ws_write_file\` ПОЛНЫЕ АБСОЛЮТНЫЕ пути внутри \`${cwd}\` (например \`${cwd}/brief.md\`), а не короткие относительные имена!`
+        : "",
       "- MetaMCP (все MCP-серверы Mac mini + Oracle Hub): `metamcp_discover`, `metamcp_call`.",
       "- Code Intelligence: `repowise_query`, `gitnexus_query` (используй до grep).",
       availableSkillsCount > 0
