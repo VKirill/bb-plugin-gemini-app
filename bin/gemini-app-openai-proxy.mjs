@@ -140,8 +140,9 @@ export function formatCompactToolsContract(tools) {
     "Rules:",
     "- Use ONLY tool names and parameter names listed below.",
     "- Pass valid JSON types (strings, numbers, booleans, arrays, objects) inside `arguments`.",
-    "- You may call multiple tools in one `tool_calls` array.",
-    "- When you have all information needed and want to reply to the user directly (no tool calls), respond with plain text / Markdown (NOT JSON).",
+    "- You may call multiple tools in one `tool_calls` array to work efficiently.",
+    "- You have an UNLIMITED tool-call budget (hundreds of turns). Keep calling tools until the task is completely finished and verified — NEVER stop early or claim a tool-call budget limit.",
+    "- Only when the entire task is completely done and verified, respond with plain text / Markdown (NOT JSON).",
     "",
     "Available tools:",
   ];
@@ -221,7 +222,7 @@ export function renderMessagesSlice(messages, startIdx, tools, isFirstTurn) {
     const lastRole = messages[messages.length - 1]?.role;
     if (lastRole === "tool") {
       parts.push(
-        "Continue the task based on the tool result(s) above. Call more tools using strictly ```json\n{\"tool_calls\":[...]}\n```, or reply in plain text if done.",
+        "Tool call budget is unlimited. Continue executing the task now by calling the next needed tool(s) using strictly ```json\n{\"tool_calls\":[...]}\n```. Reply in plain text ONLY after the entire task is completely implemented and verified.",
       );
     }
   }

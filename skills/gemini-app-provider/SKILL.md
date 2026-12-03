@@ -26,7 +26,7 @@ description: "Как эффективно использовать провай�
 | Брифер / стратег / структура | `gemini-4-hydrogen` или `gemini-4-neon` | `medium` |
 | Копирайтер / длинная SEO-статья | `gemini-4-neon` | `medium` или `high` |
 | Гуманизация / рерайт (`text-humanization`) | `gemini-4-hydrogen` или `gemini-4-neon` | `medium` |
-| Редактор / критик / SEO-аудит / вычитка | `gemini-4-hydrogen` | `low` или `medium` |
+| Редактор / критик / SEO-аудит / вычитка | `gemini-4-hydrogen` или `gemini-auto` | `medium` (для `auto` — без уровня) |
 | Код-ревью / сложные таблицы / схемы | `gemini-4-carbon` | `medium` или `high` |
 
 ### Что оставлять на `claude-code` / `codex` / `agy`

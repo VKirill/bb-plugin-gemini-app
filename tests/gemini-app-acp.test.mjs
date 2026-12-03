@@ -69,11 +69,13 @@ test("ACP initialize, model/effort switching, multi-turn continuation, and sessi
     return;
   }
 
+  const mockLog = path.join(tmpDir, "mock-cli.jsonl");
   const env = {
     GEMINI_APP_STATE_DIR: tmpDir,
     GEMINI_APP_ENABLE_TOOLS: "0",
     GEMINI_APP_FORWARD_INSTRUCTIONS: "0",
     MOCK_CLI_MODE: "echo",
+    MOCK_CLI_LOG: mockLog,
   };
 
   const acp1 = startAcp(env);
@@ -85,7 +87,44 @@ test("ACP initialize, model/effort switching, multi-turn continuation, and sessi
     const created = await acp1.call("session/new", { cwd: tmpDir, mcpServers: [] });
     assert.ok(created.sessionId.startsWith("ga-"));
     assert.equal(created.models.availableModels.length, 4);
-    assert.equal(created.configOptions.find((o) => o.id === "effort").options.length, 3);
+    assert.equal(created.models.availableModels[0].modelId, "gemini-auto");
+    assert.equal(created.models.currentModelId, "gemini-4-hydrogen");
+    assert.deepEqual(
+      created.configOptions.find((o) => o.id === "effort").options.map((o) => o.value),
+      ["medium", "high"],
+    );
+
+    // Switching to gemini-auto exposes no reasoning efforts and omits --effort on CLI
+    const autoCfg = await acp1.call("session/set_config_option", {
+      sessionId: created.sessionId,
+      configId: "model",
+      value: "gemini-auto",
+    });
+    assert.deepEqual(autoCfg.configOptions.find((o) => o.id === "effort").options, []);
+    const rAuto = await acp1.call("session/prompt", {
+      sessionId: created.sessionId,
+      prompt: [{ type: "text", text: "Проверка авто" }],
+    });
+    assert.equal(rAuto.stopReason, "end_turn");
+    const cliCalls = fs.readFileSync(mockLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(cliCalls[0].cmd, "send");
+    assert.ok(cliCalls[0].args.includes("auto"));
+    assert.equal(cliCalls[0].args.includes("--effort"), false);
+
+    // Switching to hydrogen exposes only medium/high and rejects low
+    const hydCfg = await acp1.call("session/set_config_option", {
+      sessionId: created.sessionId,
+      configId: "model",
+      value: "gemini-4-hydrogen",
+    });
+    assert.deepEqual(
+      hydCfg.configOptions.find((o) => o.id === "effort").options.map((o) => o.value),
+      ["medium", "high"],
+    );
+    await assert.rejects(
+      acp1.call("session/set_config_option", { sessionId: created.sessionId, configId: "effort", value: "low" }),
+      /unknown reasoning level low/,
+    );
 
     await acp1.call("session/set_model", { sessionId: created.sessionId, modelId: "gemini-4-neon" });
     await acp1.call("session/set_config_option", { sessionId: created.sessionId, configId: "effort", value: "high" });
@@ -95,12 +134,11 @@ test("ACP initialize, model/effort switching, multi-turn continuation, and sessi
       prompt: [{ type: "text", text: "<system_instructions>BB internal rules</system_instructions>\nНапиши черновик про кофе" }],
     });
     assert.equal(r1.stopReason, "end_turn");
-    const msg1 = acp1.updates
+    const chunksAfterR1 = acp1.updates
       .filter((u) => u.sessionId === created.sessionId && u.update.sessionUpdate === "agent_message_chunk")
-      .map((u) => u.update.content.text)
-      .join("");
-    assert.match(msg1, /MOCK\[neon\/high\/new\] Напиши черновик про кофе/);
-    assert.doesNotMatch(msg1, /BB internal rules/);
+      .map((u) => u.update.content.text);
+    assert.match(chunksAfterR1[1], /MOCK\[neon\/high\/cont:c_mock_001:Черновик SEO статьи\] Напиши черновик про кофе/);
+    assert.doesNotMatch(chunksAfterR1[1], /BB internal rules/);
 
     const r2 = await acp1.call("session/prompt", {
       sessionId: created.sessionId,
@@ -110,7 +148,7 @@ test("ACP initialize, model/effort switching, multi-turn continuation, and sessi
     const chunks = acp1.updates
       .filter((u) => u.sessionId === created.sessionId && u.update.sessionUpdate === "agent_message_chunk")
       .map((u) => u.update.content.text);
-    assert.match(chunks[1], /MOCK\[neon\/high\/cont:c_mock_001:Черновик SEO статьи\] Сократи вступление/);
+    assert.match(chunks[2], /MOCK\[neon\/high\/cont:c_mock_001:Черновик SEO статьи\] Сократи вступление/);
 
     await acp1.close();
 
@@ -207,12 +245,19 @@ test("Pure helper exports work cross-platform (skills parsing, JSON parser, path
   const mod = await import(path.join(ROOT, "bin", "gemini-app-acp.mjs"));
   assert.deepEqual(
     mod.MODELS.map((m) => m.value),
-    ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-auto"],
+    ["gemini-auto", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-neon"],
   );
   assert.deepEqual(
     mod.EFFORTS.map((e) => e.value),
-    ["low", "medium", "high"],
+    ["medium", "high"],
   );
+  assert.deepEqual(mod.effortsForModel("gemini-auto"), []);
+  assert.deepEqual(
+    mod.effortsForModel("gemini-4-hydrogen").map((e) => e.value),
+    ["medium", "high"],
+  );
+  assert.equal(mod.normalizeEffortForModel("gemini-4-hydrogen", "low"), "medium");
+  assert.equal(mod.normalizeEffortForModel("gemini-auto", "high"), "");
   const parsedMap = mod.parseBbSkillsFromInstructions(
     "Available bb skills:\n- seo-writer: Writes SEO articles (SKILL.md: /tmp/skills/seo-writer/SKILL.md)\n",
   );
@@ -320,6 +365,13 @@ test("Pure helper exports work cross-platform (skills parsing, JSON parser, path
     const aifSkillRes = mod.executeReadTool({ cwd, skillsMap: {}, attachedPaths: new Set() }, { tool: "read_skill", name: "aif-review" });
     assert.equal(aifSkillRes.ok, true);
     assert.match(aifSkillRes.output, /AIF-REV-OK/);
+
+    // Native MCP mode preamble (opt-in via GEMINI_APP_NATIVE_MCP=1 / options.nativeMcp)
+    const mcpPreamble = mod.buildToolsPreamble(cwd, 5, { nativeMcp: true, mcpConnector: "Bb Gemini Mcp" });
+    assert.match(mcpPreamble, /BB NATIVE MCP MODE/);
+    assert.match(mcpPreamble, /Bb Gemini Mcp/);
+    assert.match(mcpPreamble, /metamcp_discover/);
+    assert.match(mcpPreamble, /repowise_query/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

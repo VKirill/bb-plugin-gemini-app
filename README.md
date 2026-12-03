@@ -14,8 +14,8 @@
 
 - **Работает в свёрнутом окне (`AXMinimized=true`, `active=false`)**: отправка промпта, ожидание ответа, чтение полного Markdown через `copy-button` (с сохранением и восстановлением буфера обмена) и переключение чатов работают без перехвата фокуса.
 - **Выбор моделей и уровней рассуждений прямо в BB:**
-  - Модели: `Gemini 4 Hydrogen · Ask`, `Gemini 4 Neon · Ask`, `Gemini 4 Carbon · Ask`, `Gemini Auto · Ask`
-  - Уровни рассуждений (`reasoningLevels`): `Low`, `Medium`, `High`
+  - Модели: `Gemini Auto · Ask` (без выбора уровня рассуждений), `Gemini 4 Hydrogen · Ask`, `Gemini 4 Carbon · Ask`, `Gemini 4 Neon · Ask`
+  - Уровни рассуждений (`reasoningLevels`): `Medium`, `High` (для `Auto` скрыты, так как `Авто` в `Gemini.app` не имеет переключателя уровня)
 - **Продолжение существующих чатов (в т.ч. при 50+ / 500+ чатах):**
   - Каждый BB-тред (`sessionId`) привязывается к конкретному чату Gemini (`ZCHATUUID` + `ZROBINCONVERSATIONID` + `searchHint`) в `~/.gemini-app-bridge/acp-sessions.json`.
   - При отправке правок копирайтеру в тот же тред провайдер возвращает окно точно в нужный чат через 3 уровня: прямой клик в `AXOutline` → O(1)-поиск `gemini_search_row_<ZROBINCONVERSATIONID>` → постраничный скролл сайдбара.
@@ -73,7 +73,10 @@ bb plugin install git:https://github.com/VKirill/bb-plugin-gemini-app.git@v0.3.0
 
 - **Только macOS** (проверялся только на macOS).
 - **Одно окно = последовательная очередь:** параллельные запросы встают в очередь по `window.lock` (по умолчанию до 15 мин ожидания).
-- **Инструменты работают через JSON Tool Loop (BB Bridge):** `list_dir`, `read_file`, `read_skill`, `write_files`, `git_diff`, `run_command` и `bb_spawn_agent`/`bb_wait_thread`/`bb_tell_thread` исполняются на стороне ACP-моста (MCP-серверы напрямую в `Gemini.app` не подключаются — для MCP-задач делегируй субтред на `agy` / `claude-code` / `codex`).
+- **Нативный режим MCP (опционально, через `gemini-mcp-gateway`):**
+  - В потребительском `Gemini.app` можно подключить удалённый StreamableHTTP MCP-коннектор (`Ещё → Настроить → Коннекторы → + Пользовательское`, с OAuth 2.1 + PKCE) — например, наш `Bb Gemini Mcp` (`https://bb.vechkasov.pro/gemini-mcp`), открывающий 12 нативных инструментов (`bb_projects`, `bb_threads`, `bb_agent`, `ws_list_dir`, `ws_read_file`, `ws_write_file`, `ws_git`, `ws_run_command`, `metamcp_discover`, `metamcp_call`, `repowise_query`, `gitnexus_query`).
+  - После одноразового включения «Разрешать всегда» для инструментов в `Gemini.app` вызовы выполняются нативно и параллельно **внутри одного хода** даже в свёрнутом окне (`minimized=true`), без многошагового JSON Tool Loop.
+  - Включается в настройках плагина BB (**Use Native MCP connector / Нативный MCP-коннектор**, `nativeMcp=true` и `mcpConnector="Bb Gemini Mcp"`) или переменными окружения `GEMINI_APP_NATIVE_MCP=1` / `GEMINI_APP_MCP_CONNECTOR`. При выключенном флаге сохраняется классический JSON Tool Loop. Для Native MCP рекомендуются `Gemini Auto · Ask` или `Gemini 4 Hydrogen · Ask` (`Medium`/`High`).
 - **Селекторы UI:** опирается на системные `AXIdentifier` (`tab_stop_model_selector`, `send_button`, `stop_button`, `copy-button`, `sidebar_header_search`, `gemini_search_view`, `sidebar.conversation.<uuid>`), но при крупных редизайнах `Gemini.app` может потребоваться обновление.
 
 ---

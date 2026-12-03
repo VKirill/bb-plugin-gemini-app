@@ -16,7 +16,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.3.4";
+export const VERSION = "0.3.5";
 
 const HOME = os.homedir();
 const STATE_DIR = process.env.GEMINI_APP_STATE_DIR || path.join(HOME, ".gemini-app-bridge");
@@ -67,26 +67,38 @@ function resolveCliPath() {
 }
 
 export const MODELS = [
-  { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen · Ask", cliArg: "hydrogen" },
-  { value: "gemini-4-neon", name: "Gemini 4 Neon · Ask", cliArg: "neon" },
-  { value: "gemini-4-carbon", name: "Gemini 4 Carbon · Ask", cliArg: "carbon" },
-  { value: "gemini-auto", name: "Gemini Auto · Ask", cliArg: "auto" },
+  { value: "gemini-auto", name: "Gemini Auto · Ask", cliArg: "auto", supportsEffort: false },
+  { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen · Ask", cliArg: "hydrogen", supportsEffort: true },
+  { value: "gemini-4-carbon", name: "Gemini 4 Carbon · Ask", cliArg: "carbon", supportsEffort: true },
+  { value: "gemini-4-neon", name: "Gemini 4 Neon · Ask", cliArg: "neon", supportsEffort: true },
 ];
 
 export const EFFORTS = [
-  { value: "low", name: "Low" },
   { value: "medium", name: "Medium" },
   { value: "high", name: "High" },
 ];
 
+export function effortsForModel(modelId) {
+  const m = MODELS.find((x) => x.value === modelId);
+  return m && m.supportsEffort === false ? [] : EFFORTS;
+}
+
+export function normalizeEffortForModel(modelId, rawEffort) {
+  const allowed = effortsForModel(modelId);
+  if (allowed.length === 0) return "";
+  return allowed.some((e) => e.value === rawEffort) ? rawEffort : allowed[0].value;
+}
+
 const DEFAULT_MODEL_ENV = (process.env.GEMINI_APP_DEFAULT_MODEL || "gemini-4-hydrogen").trim();
 const DEFAULT_EFFORT_ENV = (process.env.GEMINI_APP_DEFAULT_EFFORT || "medium").trim();
-const DEFAULT_MODEL = MODELS.some((m) => m.value === DEFAULT_MODEL_ENV) ? DEFAULT_MODEL_ENV : MODELS[0].value;
+const DEFAULT_MODEL = MODELS.some((m) => m.value === DEFAULT_MODEL_ENV) ? DEFAULT_MODEL_ENV : "gemini-4-hydrogen";
 const DEFAULT_EFFORT = EFFORTS.some((e) => e.value === DEFAULT_EFFORT_ENV) ? DEFAULT_EFFORT_ENV : "medium";
 const FORWARD_INSTRUCTIONS = process.env.GEMINI_APP_FORWARD_INSTRUCTIONS !== "0";
 const LOAD_AGENTS_MD = process.env.GEMINI_APP_LOAD_AGENTS_MD !== "0";
 const ENABLE_TOOLS = process.env.GEMINI_APP_ENABLE_TOOLS !== "0";
 const ENABLE_SHELL = process.env.GEMINI_APP_ENABLE_SHELL !== "0";
+const NATIVE_MCP = process.env.GEMINI_APP_NATIVE_MCP === "1";
+const MCP_CONNECTOR = (process.env.GEMINI_APP_MCP_CONNECTOR || "Bb Gemini Mcp").trim();
 const AUTO_INLINE_SKILLS = process.env.GEMINI_APP_AUTO_INLINE_SKILLS !== "0";
 const CUSTOM_PREAMBLE = (process.env.GEMINI_APP_CUSTOM_PREAMBLE || "").trim();
 const MAX_TOOL_ROUNDS = Math.max(1, Math.min(30, Number(process.env.GEMINI_APP_MAX_TOOL_ROUNDS || 16)));
@@ -394,12 +406,14 @@ export function buildProjectSnapshot(cwd) {
     if (entries.length > 0) {
       lines.push(`Файлы верхнего уровня: ${entries.join(", ")}`);
     }
-    const hasAif =
-      fs.existsSync(path.join(cwd, ".ai-factory.json")) || fs.existsSync(path.join(cwd, ".ai-factory"));
-    if (hasAif) {
-      lines.push(
-        "AI Factory обнаружен (.ai-factory.json / .ai-factory/): читай .ai-factory/skill-context/ и используй run_command для команд `bb plugin run aif-chat ...` и `bb thread ...`.",
-      );
+    if (ENABLE_SHELL) {
+      const hasAif =
+        fs.existsSync(path.join(cwd, ".ai-factory.json")) || fs.existsSync(path.join(cwd, ".ai-factory"));
+      if (hasAif) {
+        lines.push(
+          "AI Factory обнаружен (.ai-factory.json / .ai-factory/): читай .ai-factory/skill-context/ и используй run_command для команд `bb plugin run aif-chat ...` и `bb thread ...`.",
+        );
+      }
     }
     const localSkills = new Set();
     for (const relDir of [".claude/skills", ".agents/skills", ".gemini/skills", ".codex/skills", ".bb/skills", "skills"]) {
@@ -418,6 +432,10 @@ export function buildProjectSnapshot(cwd) {
       lines.push(`Локальные скиллы проекта (${sorted.length}, открывай через read_skill): ${sorted.join(", ")}`);
     }
   } catch {}
+
+  if (!ENABLE_SHELL) {
+    return lines.join("\n");
+  }
 
   try {
     const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
@@ -476,17 +494,63 @@ export function isDestructiveCommand(cmd) {
   return false;
 }
 
-export function buildToolsPreamble(cwd, availableSkillsCount) {
-  const shellExamples = ENABLE_SHELL
-    ? [
-        '{"tool":"git_diff","ref":"HEAD"}',
-        '{"tool":"run_command","command":"bb status"}',
-        '{"tool":"bb_spawn_agent","provider":"agy","model":"","title":"Task worker","prompt":"..."}',
-        '{"tool":"bb_wait_thread","threadId":"thr_..."}',
-        '{"tool":"bb_tell_thread","threadId":"thr_...","message":"..."}',
-        '{"tool":"bb_list_threads"}',
-      ].join(",")
-    : "";
+export function buildToolsPreamble(cwd, availableSkillsCount, options = {}) {
+  const nativeMcp = options.nativeMcp ?? NATIVE_MCP;
+  const mcpConnector = (options.mcpConnector ?? MCP_CONNECTOR).trim() || "Bb Gemini Mcp";
+  if (nativeMcp) {
+    return [
+      `[BB NATIVE MCP MODE — КОННЕКТОР "${mcpConnector}"]`,
+      buildProjectSnapshot(cwd),
+      `У тебя подключён нативный MCP-коннектор "${mcpConnector}". Для всех действий с файлами, Git, BB, MetaMCP и поиском по коду вызывай ЕГО ИНСТРУМЕНТЫ НАТИВНО (можно параллельно в одном ходе), НЕ пиши JSON-блоки вручную и НЕ открывай Canvas:`,
+      "- BB Hub: `bb_projects`, `bb_threads`, `bb_agent` (spawn/tell/wait/stop дочерних тредов `agy`/`codex`/`claude-code`/`pi`).",
+      "- Файлы и команды Mac mini: `ws_list_dir`, `ws_read_file` (вкл. `skillName` и `listSkills=true`), `ws_write_file`, `ws_git`, `ws_run_command` (используй `/usr/bin/trash`, не `rm`).",
+      "- MetaMCP (все MCP-серверы Mac mini + Oracle Hub): `metamcp_discover`, `metamcp_call`.",
+      "- Code Intelligence: `repowise_query`, `gitnexus_query` (используй до grep).",
+      availableSkillsCount > 0
+        ? `Доступно скиллов BB в сессии: ${availableSkillsCount} (читай через \`ws_read_file(skillName="...")\`).`
+        : "",
+      CUSTOM_PREAMBLE ? `Дополнительные правила пользователя:\n${CUSTOM_PREAMBLE}` : "",
+      "После выполнения инструментов отвечай обычным чистым Markdown-текстом.",
+      "[КОНЕЦ ИНСТРУКЦИИ MCP]",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (!ENABLE_SHELL) {
+    // Lean, non-triggering JSON-exchange preamble for Content Factory / writer workflows.
+    // Explicitly frames Gemini as a text-only model whose JSON output is parsed externally,
+    // avoiding consumer Gemini self-capability refusals (especially on Neon High).
+    return [
+      "Формат JSON-обмена с внешним редактором контента (ты работаешь только с текстом — внешняя программа пользователя сама читает и сохраняет файлы по твоему JSON; редактор Canvas не открывай):",
+      buildProjectSnapshot(cwd),
+      "",
+      "1. Если нужно получить текст файла или инструкции скилла — ответь СТРОГО одним блоком ```json ... ``` без текста снаружи, и программа пришлёт содержимое в следующем сообщении:",
+      "```json",
+      '{"tool_calls":[{"tool":"list_dir","path":"."},{"tool":"read_file","path":"brief.md"},{"tool":"read_skill","name":"skill-name","file":"SKILL.md"}]}',
+      "```",
+      "",
+      "2. Когда итоговый текст готов — верни его СТРОГО в одном блоке ```json ... ``` без текста снаружи (Markdown-разметка #, ##, **, таблицы внутри JSON сохраняется без потерь; если в задании просят итоговый блок вроде ```yaml\\nready: true\\nfile: ...\\n```, помести его внутрь поля summary):",
+      "```json",
+      '{"files":[{"path":"article.md","content":"# Заголовок\\n\\nПолный текст..."}],"summary":"Краткий итог"}',
+      "```",
+      availableSkillsCount > 0
+        ? `Доступно скиллов: ${availableSkillsCount} (запрашивай через read_skill по имени и опц. file для references/*.md).`
+        : "",
+      CUSTOM_PREAMBLE ? `Дополнительные правила:\n${CUSTOM_PREAMBLE}` : "",
+      "Если работа с файлами не нужна — отвечай обычным текстом.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  const shellExamples = [
+    '{"tool":"git_diff","ref":"HEAD"}',
+    '{"tool":"run_command","command":"bb status"}',
+    '{"tool":"bb_spawn_agent","provider":"agy","model":"","title":"Task worker","prompt":"..."}',
+    '{"tool":"bb_wait_thread","threadId":"thr_..."}',
+    '{"tool":"bb_tell_thread","threadId":"thr_...","message":"..."}',
+    '{"tool":"bb_list_threads"}',
+  ].join(",");
 
   return [
     "[BB AGENT BRIDGE — ЛОКАЛЬНЫЕ ИНСТРУМЕНТЫ И ОРКЕСТРАЦИЯ BB]",
@@ -495,19 +559,17 @@ export function buildToolsPreamble(cwd, availableSkillsCount) {
     "",
     "Формат 1 — вызов инструментов (можно комбинировать несколько вызовов и даже сразу писать файлы в одном JSON: сначала запишутся `files`, затем выполнятся `tool_calls`):",
     "```json",
-    `{"tool_calls":[{"tool":"list_dir","path":"."},{"tool":"read_file","path":"relative/or/abs/path.md"},{"tool":"read_skill","name":"skill-name","file":"SKILL.md"}${shellExamples ? "," + shellExamples : ""}]}`,
+    `{"tool_calls":[{"tool":"list_dir","path":"."},{"tool":"read_file","path":"relative/or/abs/path.md"},{"tool":"read_skill","name":"skill-name","file":"SKILL.md"},${shellExamples}]}`,
     "```",
-    ENABLE_SHELL
-      ? [
-          "Инструменты BB Bridge и shell:",
-          "- `run_command`: выполняет команду zsh в `cwd` (доступны `bb`, `git`, `ai-factory`, `npm`, переменные `$BB_PROJECT_ID`, `$BB_THREAD_ID`, `$BB_ENVIRONMENT_ID`, `$BB_SERVER_URL`). Для удаления файлов используй `/usr/bin/trash`, не `rm`.",
-          "- `git_diff`: read-only `git status` + `git diff` (опционально `ref`, `path`).",
-          "- `bb_spawn_agent`: создаёт нативный дочерний субтред BB (`--parent-self`) для любого провайдера (`agy`, `claude-code`, `codex`, `pi` и т.д. — используй Antigravity/Codex/Claude для кодинга и тестов, чтобы беречь их лимиты на планировании/ревью). Можно спавнить сразу несколько воркеров в одном `tool_calls`.",
-          "- `bb_wait_thread`: ждёт завершения субтреда (`threadId`, опц. `timeoutSec`) и возвращает его финальный вывод.",
-          "- `bb_tell_thread`: отправляет правки/сообщение в существующий субтред (`threadId`, `message`).",
-          "- `bb_list_threads` / `bb_thread_output`: список тредов текущего проекта BB и чтение вывода треда.",
-        ].join("\n")
-      : "",
+    [
+      "Инструменты BB Bridge и shell:",
+      "- `run_command`: выполняет команду zsh в `cwd` (доступны `bb`, `git`, `ai-factory`, `npm`, переменные `$BB_PROJECT_ID`, `$BB_THREAD_ID`, `$BB_ENVIRONMENT_ID`, `$BB_SERVER_URL`). Для удаления файлов используй `/usr/bin/trash`, не `rm`.",
+      "- `git_diff`: read-only `git status` + `git diff` (опционально `ref`, `path`).",
+      "- `bb_spawn_agent`: создаёт нативный дочерний субтред BB (`--parent-self`) для любого провайдера (`agy`, `claude-code`, `codex`, `pi` и т.д. — используй Antigravity/Codex/Claude для кодинга и тестов, чтобы беречь их лимиты на планировании/ревью). Можно спавнить сразу несколько воркеров в одном `tool_calls`.",
+      "- `bb_wait_thread`: ждёт завершения субтреда (`threadId`, опц. `timeoutSec`) и возвращает его финальный вывод.",
+      "- `bb_tell_thread`: отправляет правки/сообщение в существующий субтред (`threadId`, `message`).",
+      "- `bb_list_threads` / `bb_thread_output`: список тредов текущего проекта BB и чтение вывода треда.",
+    ].join("\n"),
     "",
     "Формат 2 — итоговая запись/обновление одного или нескольких файлов на диск (Markdown-разметка #, ##, **, |---| внутри JSON сохраняется на 100%):",
     "```json",
@@ -950,6 +1012,8 @@ function saveSession(s) {
 }
 
 function configOptions(s) {
+  const modelEfforts = effortsForModel(s.model);
+  const currentEffort = modelEfforts.length > 0 ? normalizeEffortForModel(s.model, s.effort) : "";
   return [
     {
       id: "model",
@@ -964,8 +1028,8 @@ function configOptions(s) {
       name: "Reasoning",
       category: "thought_level",
       type: "select",
-      currentValue: s.effort,
-      options: EFFORTS,
+      currentValue: currentEffort,
+      options: modelEfforts,
     },
   ];
 }
@@ -1013,8 +1077,13 @@ function setOption(s, configId, value) {
   if (configId === "model") {
     if (!MODELS.some((m) => m.value === value)) throw new AcpError(-32602, `unknown model ${value}`);
     s.model = value;
+    if (effortsForModel(s.model).length > 0) {
+      s.effort = normalizeEffortForModel(s.model, s.effort);
+    }
   } else if (configId === "effort") {
-    if (!EFFORTS.some((e) => e.value === value)) throw new AcpError(-32602, `unknown reasoning level ${value}`);
+    const allowed = effortsForModel(s.model);
+    if (allowed.length === 0) return;
+    if (!allowed.some((e) => e.value === value)) throw new AcpError(-32602, `unknown reasoning level ${value}`);
     s.effort = value;
   } else {
     throw new AcpError(-32602, `unknown config option ${configId}`);
@@ -1148,7 +1217,7 @@ async function sendSingleGeminiTurn(s, modelObj, promptText) {
   const baseArgs = [
     "send",
     "--model", modelObj.cliArg,
-    "--effort", s.effort,
+    ...(modelObj.supportsEffort === false ? [] : ["--effort", normalizeEffortForModel(modelObj.value, s.effort)]),
     "--timeout", String(TURN_TIMEOUT_S),
     "--refusal-retries", String(REFUSAL_RETRIES),
     "--json",
@@ -1267,7 +1336,7 @@ async function runPrompt(s, params) {
     const skillsBlock = buildAutoInlinedSkillsBlock(s, rawPrompt);
 
     const promptPieces = [];
-    if (ENABLE_TOOLS && !s.toolsPreambleSent) {
+    if ((ENABLE_TOOLS || NATIVE_MCP) && !s.toolsPreambleSent) {
       promptPieces.push(buildToolsPreamble(s.cwd, Object.keys(s.skillsMap || {}).length));
       const agentsBlock = loadAgentsMdBlock(s.cwd);
       if (agentsBlock) promptPieces.push(agentsBlock);
@@ -1288,7 +1357,7 @@ async function runPrompt(s, params) {
           type: "text",
           text:
             round === 0
-              ? `Gemini App (${modelObj.name}, effort=${s.effort}): ${s.chatId ? `continuing chat ${s.chatId}` : "starting new Ask chat"}...\n`
+              ? `Gemini App (${modelObj.supportsEffort === false ? modelObj.name : `${modelObj.name}, effort=${normalizeEffortForModel(modelObj.value, s.effort)}`}): ${s.chatId ? `continuing chat ${s.chatId}` : "starting new Ask chat"}...\n`
               : `Gemini App: sending tool results (round ${round + 1}/${MAX_TOOL_ROUNDS})...\n`,
         },
       });
@@ -1372,16 +1441,27 @@ async function runPrompt(s, params) {
             results.push({ tool: tName, target: call.path || call.name || call.threadId || call.command || "", ok: false, error: msg });
           }
         }
-        nextMessage = [
-          "[РЕЗУЛЬТАТЫ ИНСТРУМЕНТОВ]",
-          ...results.map((r) =>
-            r.ok
-              ? `=== ${r.tool}: ${r.target} ===\n${r.content}`
-              : `=== ${r.tool}: ${r.target} (ERROR) ===\n${r.error || r.content}`,
-          ),
-          "[/РЕЗУЛЬТАТЫ ИНСТРУМЕНТОВ]",
-          "Продолжай выполнение задачи. Для следующих инструментов используй Формат 1 (`tool_calls`), для записи файлов — Формат 2 (`files` + `summary`), для финального текстового отчёта без записи файлов — ответь обычным текстом.",
-        ].join("\n\n");
+        nextMessage = ENABLE_SHELL
+          ? [
+              "[РЕЗУЛЬТАТЫ ИНСТРУМЕНТОВ]",
+              ...results.map((r) =>
+                r.ok
+                  ? `=== ${r.tool}: ${r.target} ===\n${r.content}`
+                  : `=== ${r.tool}: ${r.target} (ERROR) ===\n${r.error || r.content}`,
+              ),
+              "[/РЕЗУЛЬТАТЫ ИНСТРУМЕНТОВ]",
+              "Продолжай выполнение задачи (лимит вызовов JSON-инструментов не исчерпан — это внешние вызовы, а не встроенные инструменты). Для следующих вызовов используй Формат 1 (`tool_calls`), для записи файлов — Формат 2 (`files` + `summary`), для финального текстового отчёта без записи файлов — ответь обычным текстом.",
+            ].join("\n\n")
+          : [
+              "[ЗАПРОШЕННЫЕ ФАЙЛЫ]",
+              ...results.map((r) =>
+                r.ok
+                  ? `=== ${r.target || r.tool} ===\n${r.content}`
+                  : `=== ${r.target || r.tool} (ERROR) ===\n${r.error || r.content}`,
+              ),
+              "[/ЗАПРОШЕННЫЕ ФАЙЛЫ]",
+              "Продолжай работу над текстом. Если нужны ещё файлы — верни JSON с `tool_calls`. Когда итоговый текст готов — верни JSON с `files` и `summary`.",
+            ].join("\n\n");
         continue;
       }
 
@@ -1484,7 +1564,7 @@ export async function handleRequest(method, params) {
         s.searchHint = saved.searchHint || null;
         s.windowTitle = saved.windowTitle || null;
         s.model = MODELS.some((m) => m.value === saved.model) ? saved.model : s.model;
-        s.effort = EFFORTS.some((e) => e.value === saved.effort) ? saved.effort : s.effort;
+        s.effort = effortsForModel(s.model).length > 0 ? normalizeEffortForModel(s.model, saved.effort || s.effort) : s.effort;
         s.turnCount = saved.turnCount || 0;
         s.skillsMap = saved.skillsMap || {};
         s.inlinedSkills = new Set(Array.isArray(saved.inlinedSkills) ? saved.inlinedSkills : []);

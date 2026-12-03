@@ -8,36 +8,35 @@ export const GEMINI_APP_PROVIDER_ID = "gemini-app";
 export const GEMINI_APP_AGENT_COMMAND = "gemini-app-acp";
 
 export const MODEL_OPTIONS = [
-  "gemini-4-hydrogen",
-  "gemini-4-neon",
-  "gemini-4-carbon",
   "gemini-auto",
+  "gemini-4-hydrogen",
+  "gemini-4-carbon",
+  "gemini-4-neon",
 ];
 
-export const EFFORT_OPTIONS = ["low", "medium", "high"];
+export const EFFORT_OPTIONS = ["medium", "high"];
 
 const SETTINGS = {
   defaultModel: {
     type: "select",
     label: "Default model / Модель по умолчанию",
     description:
-      "Model selected in Gemini.app Ask mode when a chat starts. Can be changed per thread or Content Factory step.",
+      "Model selected in Gemini.app Ask mode when a chat starts. Auto has no reasoning selector; Hydrogen/Carbon/Neon support Medium and High.",
     options: MODEL_OPTIONS,
     experimental_optionLabels: {
-      "gemini-4-hydrogen": "Gemini 4 Hydrogen · Ask",
-      "gemini-4-neon": "Gemini 4 Neon · Ask",
-      "gemini-4-carbon": "Gemini 4 Carbon · Ask",
       "gemini-auto": "Gemini Auto · Ask",
+      "gemini-4-hydrogen": "Gemini 4 Hydrogen · Ask",
+      "gemini-4-carbon": "Gemini 4 Carbon · Ask",
+      "gemini-4-neon": "Gemini 4 Neon · Ask",
     },
     default: "gemini-4-hydrogen",
   },
   defaultEffort: {
     type: "select",
     label: "Default reasoning level / Уровень рассуждений по умолчанию",
-    description: "Reasoning level applied for Hydrogen, Neon, and Carbon models (Low, Medium, High).",
+    description: "Reasoning level applied for Hydrogen, Carbon, and Neon models (Medium, High). Ignored by Auto.",
     options: EFFORT_OPTIONS,
     experimental_optionLabels: {
-      low: "Low / Низкий",
       medium: "Medium / Средний",
       high: "High / Высокий",
     },
@@ -85,6 +84,20 @@ const SETTINGS = {
     description:
       "Enables run_command, git_diff, and native BB subthread delegation (bb_spawn_agent, bb_wait_thread, bb_tell_thread, bb_list_threads) for AI Factory / AIF Helper and Antigravity/Codex/Claude delegation. Releases Gemini.app window lock during waits.",
     default: true,
+  },
+  nativeMcp: {
+    type: "boolean",
+    label: "Use Native MCP connector / Нативный MCP-коннектор (Bb Gemini Mcp)",
+    description:
+      "Instructs Gemini.app Ask mode to call its configured remote MCP connector directly instead of JSON Tool Loop. Recommended with Gemini Auto or Gemini 4 Hydrogen (Medium/High).",
+    default: false,
+  },
+  mcpConnector: {
+    type: "string",
+    label: "Native MCP connector name / Имя MCP-коннектора",
+    description:
+      "Exact connector name configured in Gemini.app (Connectors -> Always Allow) when Native MCP mode is enabled.",
+    default: "Bb Gemini Mcp",
   },
   autoInlineSkills: {
     type: "boolean",
@@ -134,21 +147,27 @@ export default function plugin(bb: BbPluginApi): void {
   const settings = bb.settings.define(SETTINGS);
   const host = bb.hosts.experimental_client({ contract: hostContract });
 
-  const agentEnv = (v: Record<string, string | number | boolean | undefined>) => ({
-    GEMINI_APP_DEFAULT_MODEL: String(v.defaultModel ?? "gemini-4-hydrogen"),
-    GEMINI_APP_DEFAULT_EFFORT: String(v.defaultEffort ?? "medium"),
-    GEMINI_APP_KEEP_MINIMIZED: v.keepMinimized === false ? "0" : "1",
-    GEMINI_APP_REFUSAL_RETRIES: String(Math.max(0, Math.min(3, Math.floor(Number(v.refusalRetries ?? 1))))),
-    GEMINI_APP_TURN_TIMEOUT: String(Math.max(30, Math.floor(Number(v.turnTimeout ?? 300)))),
-    GEMINI_APP_QUEUE_TIMEOUT: String(Math.max(30, Math.floor(Number(v.queueTimeout ?? 900)))),
-    GEMINI_APP_ENABLE_TOOLS: v.enableTools === false ? "0" : "1",
-    GEMINI_APP_ENABLE_SHELL: v.enableShell === false ? "0" : "1",
-    GEMINI_APP_AUTO_INLINE_SKILLS: v.autoInlineSkills === false ? "0" : "1",
-    GEMINI_APP_FORWARD_INSTRUCTIONS: v.forwardInstructions === false ? "0" : "1",
-    GEMINI_APP_LOAD_AGENTS_MD: v.loadAgentsMd === false ? "0" : "1",
-    GEMINI_APP_MAX_TOOL_ROUNDS: String(Math.max(1, Math.min(30, Math.floor(Number(v.maxToolRounds ?? 16))))),
-    GEMINI_APP_CUSTOM_PREAMBLE: String(v.customPreamble ?? "").trim(),
-  });
+  const agentEnv = (v: Record<string, string | number | boolean | undefined>) => {
+    const rawEffort = String(v.defaultEffort ?? "medium");
+    const safeEffort = EFFORT_OPTIONS.includes(rawEffort) ? rawEffort : "medium";
+    return {
+      GEMINI_APP_DEFAULT_MODEL: String(v.defaultModel ?? "gemini-4-hydrogen"),
+      GEMINI_APP_DEFAULT_EFFORT: safeEffort,
+      GEMINI_APP_KEEP_MINIMIZED: v.keepMinimized === false ? "0" : "1",
+      GEMINI_APP_REFUSAL_RETRIES: String(Math.max(0, Math.min(3, Math.floor(Number(v.refusalRetries ?? 1))))),
+      GEMINI_APP_TURN_TIMEOUT: String(Math.max(30, Math.floor(Number(v.turnTimeout ?? 300)))),
+      GEMINI_APP_QUEUE_TIMEOUT: String(Math.max(30, Math.floor(Number(v.queueTimeout ?? 900)))),
+      GEMINI_APP_ENABLE_TOOLS: v.enableTools === false ? "0" : "1",
+      GEMINI_APP_ENABLE_SHELL: v.enableShell === false ? "0" : "1",
+      GEMINI_APP_NATIVE_MCP: v.nativeMcp === true ? "1" : "0",
+      GEMINI_APP_MCP_CONNECTOR: String(v.mcpConnector ?? "Bb Gemini Mcp").trim(),
+      GEMINI_APP_AUTO_INLINE_SKILLS: v.autoInlineSkills === false ? "0" : "1",
+      GEMINI_APP_FORWARD_INSTRUCTIONS: v.forwardInstructions === false ? "0" : "1",
+      GEMINI_APP_LOAD_AGENTS_MD: v.loadAgentsMd === false ? "0" : "1",
+      GEMINI_APP_MAX_TOOL_ROUNDS: String(Math.max(1, Math.min(30, Math.floor(Number(v.maxToolRounds ?? 16))))),
+      GEMINI_APP_CUSTOM_PREAMBLE: String(v.customPreamble ?? "").trim(),
+    };
+  };
 
   bb.providers.register({
     id: GEMINI_APP_PROVIDER_ID,
@@ -186,10 +205,9 @@ export default function plugin(bb: BbPluginApi): void {
       supportsThreadRename: false,
       fork: "none",
       permissionModes: ["accept-edits", "full"],
-      reasoningLevels: ["low", "medium", "high"],
+      reasoningLevels: ["medium", "high"],
     },
     reasoningLevels: [
-      { id: "low", label: "Low" },
       { id: "medium", label: "Medium" },
       { id: "high", label: "High" },
     ],
