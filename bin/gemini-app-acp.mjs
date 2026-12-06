@@ -1662,9 +1662,11 @@ async function sendSingleGeminiTurn(s, modelObj, promptText) {
       Boolean(data.rateLimited) ||
       detectRateLimitMessage(responseText) ||
       (!data.ok && detectRateLimitMessage(errMsg));
+    const hitFailedTurn = !data.ok && errCode === "failed_turn";
 
-    if (hitRateLimit && FAILOVER_ON_LIMIT && targetAccount) {
-      markAccountRateLimited(pool, targetAccount, ACCOUNT_COOLDOWN_MINUTES, responseText || errMsg);
+    if ((hitRateLimit || hitFailedTurn) && FAILOVER_ON_LIMIT && targetAccount) {
+      const cdMins = hitRateLimit ? ACCOUNT_COOLDOWN_MINUTES : Math.min(5, ACCOUNT_COOLDOWN_MINUTES);
+      markAccountRateLimited(pool, targetAccount, cdMins, responseText || errMsg);
       const alt = selectPoolAccount(pool, { strategy: POOL_STRATEGY, exclude: [...triedAccounts] });
       saveAccountPool(pool);
 
@@ -1673,7 +1675,7 @@ async function sendSingleGeminiTurn(s, modelObj, promptText) {
           sessionUpdate: "agent_thought_chunk",
           content: {
             type: "text",
-            text: `Gemini App Pool: ${targetAccount} reached limit (cooldown ${ACCOUNT_COOLDOWN_MINUTES}m) — failing over to ${alt.email}...\n`,
+            text: `Gemini App Pool: ${targetAccount} ${hitRateLimit ? `reached limit (cooldown ${cdMins}m)` : `returned failed_turn (cooldown ${cdMins}m)`} — failing over to ${alt.email}...\n`,
           },
         });
         if (isContinuation) {

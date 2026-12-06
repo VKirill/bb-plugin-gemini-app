@@ -171,9 +171,26 @@ func matchEffortDesc(_ desc: String, query: String) -> Bool {
     }
 }
 
+func appWindows(_ axApp: AXUIElement) -> [AXUIElement] {
+    (axAttr(axApp, kAXWindowsAttribute) as [AXUIElement]?) ?? []
+}
+
+func fastNodesOfApp(_ axApp: AXUIElement, fallbackWin: AXUIElement? = nil) -> [Node] {
+    var out: [Node] = []
+    let wins = appWindows(axApp)
+    if !wins.isEmpty {
+        for w in wins {
+            walk(w, skipMainSidebar: true, out: &out)
+        }
+    } else if let fw = fallbackWin {
+        walk(fw, skipMainSidebar: true, out: &out)
+    }
+    return out
+}
+
 func closePopovers(_ axApp: AXUIElement) {
     for _ in 0..<3 {
-        let pops = fastNodesOf(axApp).filter { $0.role == "AXPopover" }
+        let pops = fastNodesOfApp(axApp).filter { $0.role == "AXPopover" }
         if pops.isEmpty { break }
         for p in pops { axCancel(p.el) }
         Thread.sleep(forTimeInterval: 0.12)
@@ -183,22 +200,29 @@ func closePopovers(_ axApp: AXUIElement) {
 func waitForPopover(_ axApp: AXUIElement, minCount: Int = 1, timeout: Double = 1.5) -> [Node] {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
-        let pops = fastNodesOf(axApp).filter { $0.role == "AXPopover" }
+        let pops = fastNodesOfApp(axApp).filter { $0.role == "AXPopover" }
         if pops.count >= minCount { return pops }
         Thread.sleep(forTimeInterval: 0.1)
     }
-    return fastNodesOf(axApp).filter { $0.role == "AXPopover" }
+    return fastNodesOfApp(axApp).filter { $0.role == "AXPopover" }
 }
 
-func openModelPopover(_ axApp: AXUIElement) -> Node? {
+func openModelPopover(_ axApp: AXUIElement, _ win: AXUIElement) -> Node? {
     closePopovers(axApp)
-    for _ in 0..<2 {
-        guard let sel = fastNodesOf(axApp).first(where: { $0.id == "tab_stop_model_selector" }) else { return nil }
+    for attempt in 0..<3 {
+        if attempt > 0, let app = runningGeminiApp() {
+            app.activate(options: [])
+            Thread.sleep(forTimeInterval: 0.35)
+        }
+        guard let sel = fastNodesOfApp(axApp, fallbackWin: win).first(where: { $0.id == "tab_stop_model_selector" }) else {
+            Thread.sleep(forTimeInterval: 0.35)
+            continue
+        }
         _ = axPress(sel.el)
-        if let pop = waitForPopover(axApp, minCount: 1, timeout: 1.2).first {
+        if let pop = waitForPopover(axApp, minCount: 1, timeout: 1.5).first {
             return pop
         }
-        Thread.sleep(forTimeInterval: 0.25)
+        Thread.sleep(forTimeInterval: 0.3)
     }
     return nil
 }
@@ -228,7 +252,7 @@ func withPopoverReady<T>(_ win: AXUIElement, keepMinimized: Bool, _ body: () -> 
 func listModelsAndEfforts(_ axApp: AXUIElement, _ win: AXUIElement, keepMinimized: Bool) -> ([String], [String], String) {
     return withPopoverReady(win, keepMinimized: keepMinimized) {
         let current = fastNodesOf(win).first(where: { $0.id == "tab_stop_model_selector" })?.desc ?? ""
-        guard let p1 = openModelPopover(axApp) else { return ([], [], current) }
+        guard let p1 = openModelPopover(axApp, win) else { return ([], [], current) }
 
         var models: [String] = []
         var efforts: [String] = []
@@ -269,19 +293,28 @@ func selectModelAndEffort(_ axApp: AXUIElement, _ win: AXUIElement, model: Strin
     return withPopoverReady(win, keepMinimized: keepMinimized) {
         if let m = model, needModelChange {
             var matchedModelBtn: Node? = nil
-            for attempt in 0..<3 {
-                if let pop = openModelPopover(axApp) {
-                    if let mBtn = nodesOf(pop.el).first(where: { $0.role == "AXButton" && matchModelDesc($0.desc, query: m) }) {
+            var seenButtons: [String] = []
+            for attempt in 0..<4 {
+                if attempt > 0, let app = runningGeminiApp() {
+                    app.activate(options: [])
+                    Thread.sleep(forTimeInterval: 0.4)
+                }
+                if let pop = openModelPopover(axApp, win) {
+                    let btns = nodesOf(pop.el).filter { $0.role == "AXButton" && !$0.desc.isEmpty }
+                    seenButtons = btns.map { $0.desc }
+                    if let mBtn = btns.first(where: { matchModelDesc($0.desc, query: m) }) {
                         matchedModelBtn = mBtn
                         break
                     }
                     closePopovers(axApp)
                 }
-                if attempt < 2 { Thread.sleep(forTimeInterval: 0.6) }
+                if attempt < 3 { Thread.sleep(forTimeInterval: 0.7) }
             }
             guard let mBtn = matchedModelBtn else {
                 closePopovers(axApp)
-                return (false, "", "Model '\(m)' not found in selector popover.")
+                let curSel = fastNodesOfApp(axApp, fallbackWin: win).first(where: { $0.id == "tab_stop_model_selector" })?.desc ?? "<missing>"
+                let popsNow = fastNodesOfApp(axApp, fallbackWin: win).filter { $0.role == "AXPopover" }.count
+                return (false, "", "Model '\(m)' not found in selector popover (seen: \(seenButtons.joined(separator: " | ")); sel=\(curSel); pops=\(popsNow); min=\(isMinimized(win))).")
             }
             _ = axPress(mBtn.el)
             Thread.sleep(forTimeInterval: 0.45)
@@ -290,7 +323,7 @@ func selectModelAndEffort(_ axApp: AXUIElement, _ win: AXUIElement, model: Strin
 
         let selAfterModel = fastNodesOf(win).first(where: { $0.id == "tab_stop_model_selector" })?.desc ?? ""
         if !isAuto, let ef = effort, !matchEffortDesc(selAfterModel, query: ef) {
-            guard let pop1 = openModelPopover(axApp),
+            guard let pop1 = openModelPopover(axApp, win),
                   let effortTrigger = nodesOf(pop1.el).first(where: {
                       $0.role == "AXButton" && ($0.desc.lowercased().contains("рассужд") || $0.desc.lowercased().contains("reason") || $0.desc.lowercased().contains("think"))
                   }) else {
@@ -636,7 +669,7 @@ func isRateLimitResponse(_ text: String) -> Bool {
 // MARK: - Chat Switching (Direct -> O(1) Search -> Sidebar Scroll)
 
 func closeSearchOverlay(_ axApp: AXUIElement) {
-    if let closeBtn = fastNodesOf(axApp).first(where: { $0.id == "gemini_search_close_button" }) {
+    if let closeBtn = fastNodesOfApp(axApp).first(where: { $0.id == "gemini_search_close_button" }) {
         _ = axPress(closeBtn.el)
         Thread.sleep(forTimeInterval: 0.25)
     }
@@ -691,7 +724,7 @@ func switchViaSearch(_ axApp: AXUIElement, _ win: AXUIElement, chatId: String, s
     let titleBefore: String = axAttr(win, kAXTitleAttribute) ?? ""
 
     return withPopoverReady(win, keepMinimized: keepMinimized) {
-        var searchView = fastNodesOf(axApp).first(where: { $0.id == "gemini_search_view" })
+        var searchView = fastNodesOfApp(axApp, fallbackWin: win).first(where: { $0.id == "gemini_search_view" })
         if searchView == nil {
             guard let searchBtn = fastNodesOf(win).first(where: { $0.id == "sidebar_header_search" }) else {
                 return (false, "sidebar_header_search not found")
@@ -700,7 +733,7 @@ func switchViaSearch(_ axApp: AXUIElement, _ win: AXUIElement, chatId: String, s
             let openDl = Date().addingTimeInterval(2.0)
             while Date() < openDl {
                 Thread.sleep(forTimeInterval: 0.12)
-                if let sv = fastNodesOf(axApp).first(where: { $0.id == "gemini_search_view" }) {
+                if let sv = fastNodesOfApp(axApp, fallbackWin: win).first(where: { $0.id == "gemini_search_view" }) {
                     searchView = sv
                     break
                 }
@@ -850,10 +883,18 @@ func isStopButton(_ n: Node) -> Bool {
     return d == "остановить" || d == "stop" || d == "остановить ответ" || d == "stop response" || d == "stop generating"
 }
 
-func waitForTurnCompletion(_ win: AXUIElement, prevCopies: Int, logPath: String?, logOffset: UInt64, timeoutSecs: Double) -> Bool {
+enum TurnWaitResult {
+    case completed
+    case failedTurn(String)
+    case timedOut
+}
+
+func waitForTurnCompletion(_ win: AXUIElement, prevCopies: Int, logPath: String?, logOffset: UInt64, timeoutSecs: Double) -> TurnWaitResult {
     let deadline = Date().addingTimeInterval(timeoutSecs)
     var lastText = ""
     var stableTicks = 0
+    var failedTurnRetries = 0
+    var sawErrorTicks = 0
     while Date() < deadline {
         Thread.sleep(forTimeInterval: 0.35)
         let cur = fastNodesOf(win)
@@ -865,18 +906,40 @@ func waitForTurnCompletion(_ win: AXUIElement, prevCopies: Int, logPath: String?
         if curCopies.count > prevCopies && !hasStopBtn {
             let latestDesc = curTexts.last?.desc ?? ""
             if logDone {
-                return true
+                return .completed
             }
             if !latestDesc.isEmpty && latestDesc == lastText {
                 stableTicks += 1
-                if stableTicks >= 3 { return true }
+                if stableTicks >= 3 { return .completed }
             } else {
                 lastText = latestDesc
                 stableTicks = 0
             }
+            continue
+        }
+
+        // Detect Gemini.app native failed-turn banner ("Что-то пошло не так" / "Something went wrong")
+        if !hasStopBtn {
+            let errNodes = cur.filter { $0.id == "chat.failedTurnErrorView" }
+            if !errNodes.isEmpty {
+                sawErrorTicks += 1
+                if sawErrorTicks >= 2 {
+                    let errMsg = errNodes.first(where: { $0.role == "AXStaticText" })?.val ?? "Gemini failed to generate content"
+                    if failedTurnRetries < 1, let retryBtn = errNodes.first(where: { $0.role == "AXButton" }) {
+                        failedTurnRetries += 1
+                        sawErrorTicks = 0
+                        _ = axPress(retryBtn.el)
+                        Thread.sleep(forTimeInterval: 1.0)
+                        continue
+                    }
+                    return .failedTurn(errMsg)
+                }
+            } else {
+                sawErrorTicks = 0
+            }
         }
     }
-    return false
+    return .timedOut
 }
 
 func readLatestResponse(_ win: AXUIElement, prevTexts: Int, useCopy: Bool) -> (String, String, Int) {
@@ -1164,7 +1227,8 @@ case "switch-account":
     }
 
 case "send":
-    let (app, axApp, win) = requireGeminiWindow(jsonOut: cfg.jsonOut)
+    let (app, axApp, initialWin) = requireGeminiWindow(jsonOut: cfg.jsonOut)
+    var win = initialWin
     closeSearchOverlay(axApp)
 
     var activeAccountEmail = cfg.account ?? ""
@@ -1181,6 +1245,18 @@ case "send":
         }
         activeAccountEmail = resolvedEmail.isEmpty ? targetAcc : resolvedEmail
         accountSwitched = switched
+        if switched {
+            // Re-fetch AXWindow after account switch (Gemini.app rebuilds window hierarchy)
+            let dl = Date().addingTimeInterval(3.0)
+            while Date() < dl {
+                if let freshWin = (axAttr(axApp, kAXWindowsAttribute) as [AXUIElement]?)?.first {
+                    win = freshWin
+                    let hasSel = fastNodesOf(win).contains(where: { $0.id == "tab_stop_model_selector" && !$0.desc.isEmpty })
+                    if hasSel { break }
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+        }
     }
 
     var promptText = ""
@@ -1270,7 +1346,12 @@ case "send":
     }
 
     // 5. Wait for completion
-    guard waitForTurnCompletion(win, prevCopies: prevCopies, logPath: logPath, logOffset: logOffset, timeoutSecs: cfg.timeoutSecs) else {
+    switch waitForTurnCompletion(win, prevCopies: prevCopies, logPath: logPath, logOffset: logOffset, timeoutSecs: cfg.timeoutSecs) {
+    case .completed:
+        break
+    case .failedTurn(let msg):
+        failJson("failed_turn", "Gemini.app returned a failed-turn error after retry: \(msg)", jsonOut: cfg.jsonOut, exitCode: 13)
+    case .timedOut:
         failJson("timeout", "Timed out waiting for Gemini response after \(Int(cfg.timeoutSecs))s.", jsonOut: cfg.jsonOut, exitCode: 9)
     }
 
@@ -1289,8 +1370,7 @@ case "send":
         _ = axPress(regen.el)
         Thread.sleep(forTimeInterval: 0.8)
         // Wait for stop_button to finish and copy-button to settle again
-        let retryDone = waitForTurnCompletion(win, prevCopies: max(0, turnIndex - 1), logPath: logPath, logOffset: retryLogOffset, timeoutSecs: cfg.timeoutSecs)
-        if retryDone {
+        if case .completed = waitForTurnCompletion(win, prevCopies: max(0, turnIndex - 1), logPath: logPath, logOffset: retryLogOffset, timeoutSecs: cfg.timeoutSecs) {
             let (newText, newMethod, newTurn) = readLatestResponse(win, prevTexts: prevTexts, useCopy: cfg.useCopy)
             if !newText.isEmpty {
                 responseText = newText
