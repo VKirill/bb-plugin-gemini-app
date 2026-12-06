@@ -249,16 +249,18 @@ export function compactSkillsCatalogInInstructions(body) {
 export function stripSystemInstructions(text) {
   const raw = String(text || "");
   if (FORWARD_INSTRUCTIONS) {
-    // Keep BB <system_instructions> intact (BB harness, custom-instructions, thread-instructions),
-    // compacting the verbose `Available bb skills:` catalog into a 1-line index (full paths are already in s.skillsMap).
-    const maxSysChars = 48000;
+    // Keep BB instructions intact, compacting the verbose `Available bb skills:` catalog into a 1-line index.
+    // Avoid raw <system_instructions> XML wrapper tags in Native MCP mode (consumer Gemini 4 Neon treats
+    // pseudo-XML system tags + infra rules in a user message as prompt injection and returns a boilerplate refusal).
+    const maxSysChars = NATIVE_MCP ? 6000 : 48000;
     return raw
       .replace(/<system_instructions>([\s\S]*?)<\/system_instructions>/gi, (_m, inner) => {
         const body = compactSkillsCatalogInInstructions(String(inner || "").trim());
-        if (body.length <= maxSysChars) return `<system_instructions>\n${body}\n</system_instructions>`;
-        const head = body.slice(0, 28000);
-        const tail = body.slice(-19000);
-        return `<system_instructions>\n${head}\n\n...[truncated ${body.length - 47000} chars]...\n\n${tail}\n</system_instructions>`;
+        const sliced =
+          body.length <= maxSysChars
+            ? body
+            : `${body.slice(0, Math.floor(maxSysChars * 0.6))}\n\n...[truncated]...\n\n${body.slice(-Math.floor(maxSysChars * 0.35))}`;
+        return NATIVE_MCP ? `Правила ответа и среды:\n${sliced}` : `<system_instructions>\n${sliced}\n</system_instructions>`;
       })
       .trim();
   }
@@ -289,8 +291,11 @@ export function loadAgentsMdBlock(cwd) {
     } catch {}
   }
 
-  // 1. Global user rules (~/AGENTS.md)
-  tryLoad(path.join(HOME, "AGENTS.md"), "global_agents_md", 16000);
+  // 1. Global user rules (~/AGENTS.md) — skip in Native MCP mode (Bb Gemini Commander exposes
+  //    `bb_get_instructions` on demand, avoiding huge infra blocks that trigger Gemini 4 Neon refusals).
+  if (!NATIVE_MCP) {
+    tryLoad(path.join(HOME, "AGENTS.md"), "global_agents_md", 16000);
+  }
 
   // 2. Project / section rules (<cwd>/AGENTS.md or fallback <cwd>/CLAUDE.md)
   if (cwd) {
@@ -510,22 +515,17 @@ export function buildToolsPreamble(cwd, availableSkillsCount, options = {}) {
     const isCommander = /commander/i.test(mcpConnector);
     if (isCommander) {
       return [
-        `[BB NATIVE MCP MODE — КОННЕКТОР "${mcpConnector}"]`,
+        `Контекст рабочей папки и коннектора "${mcpConnector}":`,
         buildProjectSnapshot(cwd),
-        `У тебя подключён нативный Rust MCP-коннектор "${mcpConnector}" (27 инструментов). Для всех действий с файлами, кодом, терминалом, BB Hub, AI Factory (AIF) и MCPHub вызывай ЕГО ИНСТРУМЕНТЫ НАТИВНО (можно параллельно в одном ходе), НЕ пиши JSON-блоки вручную и НЕ открывай Canvas:`,
-        "- BB Hub и скиллы: `bb_get_instructions` (загрузить ~/AGENTS.md и правила проекта), `bb_skills_list` (поиск по всем скиллам BB Hub, вкл. AIF), `bb_skill_read` (прочитать SKILL.md и reference-файлы скилла), `bb_projects_list`, `bb_threads` (`list`/`show`/`output`/`spawn`/`tell` для запуска и проверки дочерних тредов BB).",
-        "- Файлы и поиск: `read_file`, `read_multiple_files`, `write_file`, `edit_block`, `create_directory`, `list_directory`, `move_file`, `trash_file` (используй trash, не rm), `get_file_info`, `search_files`, `search_code`.",
+        `Для чтения, редактирования и сохранения файлов используй подключённые инструменты коннектора "${mcpConnector}" (bb_get_instructions, bb_skills_list, bb_skill_read, read_file, write_file, edit_block, list_directory, mcphub_search). Не открывай Canvas.`,
         cwd
-          ? `- ВАЖНО про пути файлов: всегда передавай ПОЛНЫЕ АБСОЛЮТНЫЕ пути внутри \`${cwd}\` (например \`${cwd}/README.md\`), а не короткие относительные имена!`
+          ? `Передавай полные пути внутри \`${cwd}\` (например \`${cwd}/README.md\`).`
           : "",
-        "- Терминал и процессы: `start_process`, `read_process_output`, `interact_with_process`, `list_sessions`, `force_terminate`, `list_processes`, `kill_process`, `get_system_info`.",
-        "- MCPHub (Telegram, SEO, GitHub, базы данных и внешние MCP-серверы): `mcphub_search`, `mcphub_call`.",
         availableSkillsCount > 0
-          ? `Доступно скиллов BB в сессии: ${availableSkillsCount} (ищи через \`bb_skills_list\` и читай через \`bb_skill_read(skill="...")\`).`
+          ? `Скиллы BB в сессии (${availableSkillsCount}): ищи через \`bb_skills_list\` и читай через \`bb_skill_read\`.`
           : "",
-        CUSTOM_PREAMBLE ? `Дополнительные правила пользователя:\n${CUSTOM_PREAMBLE}` : "",
-        "После выполнения инструментов отвечай обычным чистым Markdown-текстом.",
-        "[КОНЕЦ ИНСТРУКЦИИ MCP]",
+        CUSTOM_PREAMBLE ? `Дополнительные правила:\n${CUSTOM_PREAMBLE}` : "",
+        "После выполнения инструментов отвечай чистым Markdown-текстом.",
       ]
         .filter(Boolean)
         .join("\n");
