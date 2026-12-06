@@ -239,11 +239,11 @@ func withPopoverReady<T>(_ win: AXUIElement, keepMinimized: Bool, _ body: () -> 
         Thread.sleep(forTimeInterval: 0.35)
     }
     let result = body()
-    if wasMin || keepMinimized {
+    if keepMinimized {
         _ = axSetBool(win, kAXMinimizedAttribute, true)
         Thread.sleep(forTimeInterval: 0.25)
     }
-    if let pa = prevApp, pa.bundleIdentifier != bundleId {
+    if keepMinimized, let pa = prevApp, pa.bundleIdentifier != bundleId {
         pa.activate(options: [])
     }
     return result
@@ -282,15 +282,33 @@ func listModelsAndEfforts(_ axApp: AXUIElement, _ win: AXUIElement, keepMinimize
 }
 
 func selectModelAndEffort(_ axApp: AXUIElement, _ win: AXUIElement, model: String?, effort: String?, keepMinimized: Bool) -> (Bool, String, String?) {
-    let initialSel = fastNodesOf(win).first(where: { $0.id == "tab_stop_model_selector" })?.desc ?? ""
+    let initialSel = fastNodesOfApp(axApp, fallbackWin: win).first(where: { $0.id == "tab_stop_model_selector" })?.desc ?? ""
     let isAuto = (model?.lowercased() == "auto" || model?.lowercased() == "gemini-auto")
-    let needModelChange = model != nil && !matchModelDesc(initialSel, query: model!)
-    let needEffortChange = !isAuto && effort != nil && !matchEffortDesc(initialSel, query: effort!)
-    if !needModelChange && !needEffortChange {
-        return (true, initialSel, nil)
+    if !initialSel.isEmpty {
+        let needModelChange = model != nil && !matchModelDesc(initialSel, query: model!)
+        let needEffortChange = !isAuto && effort != nil && !matchEffortDesc(initialSel, query: effort!)
+        if !needModelChange && !needEffortChange {
+            return (true, initialSel, nil)
+        }
     }
 
     return withPopoverReady(win, keepMinimized: keepMinimized) {
+        // Wait up to 5s for tab_stop_model_selector to mount (e.g. right after an account switch)
+        var liveSel = fastNodesOfApp(axApp, fallbackWin: win).first(where: { $0.id == "tab_stop_model_selector" })?.desc ?? ""
+        if liveSel.isEmpty {
+            let dl = Date().addingTimeInterval(5.0)
+            while Date() < dl {
+                Thread.sleep(forTimeInterval: 0.25)
+                liveSel = fastNodesOfApp(axApp, fallbackWin: win).first(where: { $0.id == "tab_stop_model_selector" })?.desc ?? ""
+                if !liveSel.isEmpty { break }
+            }
+        }
+        let needModelChange = model != nil && !matchModelDesc(liveSel, query: model!)
+        let needEffortChange = !isAuto && effort != nil && !matchEffortDesc(liveSel, query: effort!)
+        if !liveSel.isEmpty && !needModelChange && !needEffortChange {
+            return (true, liveSel, nil)
+        }
+
         if let m = model, needModelChange {
             var matchedModelBtn: Node? = nil
             var seenButtons: [String] = []
@@ -516,18 +534,25 @@ func findAccountMenuButton(_ win: AXUIElement) -> Node? {
     })
 }
 
-func findOpenMenu(_ root: AXUIElement, depth: Int = 0) -> AXUIElement? {
+func findOpenAccountMenu(_ root: AXUIElement, depth: Int = 0) -> AXUIElement? {
     if depth > 10 { return nil }
     let role: String = axAttr(root, kAXRoleAttribute) ?? ""
-    if role == "AXMenu" { return root }
+    if role == "AXMenuBar" { return nil }
+    if role == "AXMenu" {
+        let items: [AXUIElement] = axAttr(root, kAXChildrenAttribute) ?? []
+        if items.contains(where: { ((axAttr($0, kAXTitleAttribute) as String?) ?? "").contains("@") }) {
+            return root
+        }
+    }
     let kids: [AXUIElement] = axAttr(root, kAXChildrenAttribute) ?? []
     for k in kids {
-        if let found = findOpenMenu(k, depth: depth + 1) { return found }
+        if let found = findOpenAccountMenu(k, depth: depth + 1) { return found }
     }
     return nil
 }
 
 func readAccountMenu(_ app: NSRunningApplication, _ axApp: AXUIElement, _ win: AXUIElement) -> (current: String, accounts: [String], itemByEmail: [String: AXUIElement])? {
+    closePopovers(axApp)
     app.activate(options: [])
     Thread.sleep(forTimeInterval: 0.25)
     guard let btn = findAccountMenuButton(win),
@@ -541,13 +566,20 @@ func readAccountMenu(_ app: NSRunningApplication, _ axApp: AXUIElement, _ win: A
     CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: CGPoint(x: cx, y: cy), mouseButton: .left)?.post(tap: .cghidEventTap)
 
     var menu: AXUIElement? = nil
-    let deadline = Date().addingTimeInterval(1.5)
+    let deadline = Date().addingTimeInterval(2.0)
     while Date() < deadline {
         Thread.sleep(forTimeInterval: 0.12)
-        if let m = findOpenMenu(win) ?? findOpenMenu(axApp) {
+        if let m = findOpenAccountMenu(win) {
             menu = m
             break
         }
+        for w in appWindows(axApp) {
+            if let m = findOpenAccountMenu(w) {
+                menu = m
+                break
+            }
+        }
+        if menu != nil { break }
     }
     guard let m = menu else {
         sendEscapeKey()
@@ -598,6 +630,7 @@ func switchGeminiAccount(_ app: NSRunningApplication, _ axApp: AXUIElement, _ wi
         return (true, false, targetEmail, targetEmail, [], slotBefore, nil)
     }
 
+    let oldPid = app.processIdentifier
     return withPopoverReady(win, keepMinimized: keepMinimized) {
         guard let info = readAccountMenu(app, axApp, win) else {
             return (false, false, "", "", [], activeUserSlot(), "Could not open Gemini.app account menu.")
@@ -612,29 +645,36 @@ func switchGeminiAccount(_ app: NSRunningApplication, _ axApp: AXUIElement, _ wi
             return (false, false, info.current, info.current, info.accounts, activeUserSlot(), "Account '\(targetEmail)' not found in Gemini.app (available: \(info.accounts.joined(separator: ", "))).")
         }
 
-        let sidebarBefore = sidebarChatIds(win)
         let ok = axPress(targetItem)
         guard ok else {
             sendEscapeKey()
             return (false, false, info.current, info.current, info.accounts, activeUserSlot(), "AXPress failed for account '\(targetEmail)'.")
         }
 
-        // Wait for slot or sidebar to reflect the switched account and composer + model selector to become ready
-        let deadline = Date().addingTimeInterval(8.0)
-        var slotChanged = false
+        // Gemini.app relaunches itself with a NEW PID when switching Google accounts!
+        // Poll until the new process (or new slot) is up with a ready window, AXTextArea, and model selector.
+        let deadline = Date().addingTimeInterval(15.0)
+        var sawNewPidOrSlot = false
         while Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.25)
+            Thread.sleep(forTimeInterval: 0.3)
             let curSlot = activeUserSlot()
-            if curSlot != slotBefore {
-                slotChanged = true
+            guard let liveApp = runningGeminiApp(), !liveApp.isTerminated else { continue }
+            if liveApp.processIdentifier != oldPid || curSlot != slotBefore {
+                sawNewPidOrSlot = true
             }
-            let curNodes = fastNodesOf(win)
+            if !sawNewPidOrSlot { continue }
+
+            let liveAx = AXUIElementCreateApplication(liveApp.processIdentifier)
+            guard let liveWin = appWindows(liveAx).first else { continue }
+            let curNodes = fastNodesOf(liveWin)
             let hasInput = curNodes.contains(where: { $0.role == "AXTextArea" && $0.settable })
             let hasSelector = curNodes.contains(where: { $0.id == "tab_stop_model_selector" && !$0.desc.isEmpty })
-            let curSidebar = sidebarChatIds(win)
-            if (slotChanged || curSidebar != sidebarBefore) && hasInput && hasSelector {
-                Thread.sleep(forTimeInterval: 0.8)
-                break
+            if hasInput && hasSelector {
+                Thread.sleep(forTimeInterval: 0.5)
+                if keepMinimized {
+                    _ = axSetBool(liveWin, kAXMinimizedAttribute, true)
+                }
+                return (true, true, info.current, targetEmail, info.accounts, activeUserSlot(), nil)
             }
         }
         return (true, true, info.current, targetEmail, info.accounts, activeUserSlot(), nil)
@@ -1227,7 +1267,9 @@ case "switch-account":
     }
 
 case "send":
-    let (app, axApp, initialWin) = requireGeminiWindow(jsonOut: cfg.jsonOut)
+    let (initialApp, initialAxApp, initialWin) = requireGeminiWindow(jsonOut: cfg.jsonOut)
+    var app = initialApp
+    var axApp = initialAxApp
     var win = initialWin
     closeSearchOverlay(axApp)
 
@@ -1246,13 +1288,20 @@ case "send":
         activeAccountEmail = resolvedEmail.isEmpty ? targetAcc : resolvedEmail
         accountSwitched = switched
         if switched {
-            // Re-fetch AXWindow after account switch (Gemini.app rebuilds window hierarchy)
-            let dl = Date().addingTimeInterval(3.0)
+            // Re-acquire LIVE NSRunningApplication + AXUIElement after Gemini.app relaunches on account switch!
+            let dl = Date().addingTimeInterval(8.0)
             while Date() < dl {
-                if let freshWin = (axAttr(axApp, kAXWindowsAttribute) as [AXUIElement]?)?.first {
-                    win = freshWin
-                    let hasSel = fastNodesOf(win).contains(where: { $0.id == "tab_stop_model_selector" && !$0.desc.isEmpty })
-                    if hasSel { break }
+                if let freshApp = runningGeminiApp(), !freshApp.isTerminated {
+                    let freshAx = AXUIElementCreateApplication(freshApp.processIdentifier)
+                    if let freshWin = appWindows(freshAx).first {
+                        let hasSel = fastNodesOf(freshWin).contains(where: { $0.id == "tab_stop_model_selector" && !$0.desc.isEmpty })
+                        if hasSel {
+                            app = freshApp
+                            axApp = freshAx
+                            win = freshWin
+                            break
+                        }
+                    }
                 }
                 Thread.sleep(forTimeInterval: 0.25)
             }
