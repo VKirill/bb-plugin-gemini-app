@@ -122,9 +122,49 @@ func runningGeminiApp() -> NSRunningApplication? {
     NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first
 }
 
-func requireGeminiWindow(jsonOut: Bool) -> (NSRunningApplication, AXUIElement, AXUIElement) {
+func launchGeminiAppIfInstalled() -> Bool {
+    let candidates = [
+        "/Applications/Gemini.app",
+        (NSHomeDirectory() as NSString).appendingPathComponent("Applications/Gemini.app")
+    ]
+    guard let appPath = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
+        return false
+    }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    proc.arguments = ["-g", "-a", appPath]
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    do {
+        try proc.run()
+        proc.waitUntilExit()
+        return proc.terminationStatus == 0
+    } catch {
+        return false
+    }
+}
+
+func requireGeminiWindow(jsonOut: Bool, autoLaunch: Bool = true) -> (NSRunningApplication, AXUIElement, AXUIElement) {
     guard AXIsProcessTrusted() else {
         failJson("no_accessibility", "Accessibility permission is not granted for this process.", jsonOut: jsonOut, exitCode: 10)
+    }
+    if runningGeminiApp() == nil && autoLaunch {
+        if launchGeminiAppIfInstalled() {
+            let dl = Date().addingTimeInterval(15.0)
+            while Date() < dl {
+                Thread.sleep(forTimeInterval: 0.35)
+                if let app = runningGeminiApp(), !app.isTerminated {
+                    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+                    if let win = (axAttr(axApp, kAXWindowsAttribute) as [AXUIElement]?)?.first {
+                        let nodes = fastNodesOf(win)
+                        if nodes.contains(where: { $0.role == "AXTextArea" && $0.settable }) {
+                            Thread.sleep(forTimeInterval: 0.6)
+                            return (app, axApp, win)
+                        }
+                    }
+                }
+            }
+        }
     }
     guard let app = runningGeminiApp() else {
         failJson("not_running", "Gemini.app (\(bundleId)) is not running.", jsonOut: jsonOut, exitCode: 11)
@@ -339,12 +379,22 @@ func selectModelAndEffort(_ axApp: AXUIElement, _ win: AXUIElement, model: Strin
             closePopovers(axApp)
         }
 
-        let selAfterModel = fastNodesOf(win).first(where: { $0.id == "tab_stop_model_selector" })?.desc ?? ""
+        let selAfterModel = fastNodesOfApp(axApp, fallbackWin: win).first(where: { $0.id == "tab_stop_model_selector" })?.desc ?? ""
         if !isAuto, let ef = effort, !matchEffortDesc(selAfterModel, query: ef) {
-            guard let pop1 = openModelPopover(axApp, win),
-                  let effortTrigger = nodesOf(pop1.el).first(where: {
-                      $0.role == "AXButton" && ($0.desc.lowercased().contains("рассужд") || $0.desc.lowercased().contains("reason") || $0.desc.lowercased().contains("think"))
-                  }) else {
+            var matchedEffortTrigger: Node? = nil
+            for attempt in 0..<3 {
+                if let pop1 = openModelPopover(axApp, win) {
+                    if let et = nodesOf(pop1.el).first(where: {
+                        $0.role == "AXButton" && ($0.desc.lowercased().contains("рассужд") || $0.desc.lowercased().contains("reason") || $0.desc.lowercased().contains("think"))
+                    }) {
+                        matchedEffortTrigger = et
+                        break
+                    }
+                    closePopovers(axApp)
+                }
+                if attempt < 2 { Thread.sleep(forTimeInterval: 0.5) }
+            }
+            guard let effortTrigger = matchedEffortTrigger else {
                 closePopovers(axApp)
                 // Auto mode does not expose reasoning levels; treat as non-fatal if model is auto
                 if matchModelDesc(selAfterModel, query: "auto") {
@@ -653,12 +703,23 @@ func switchGeminiAccount(_ app: NSRunningApplication, _ axApp: AXUIElement, _ wi
 
         // Gemini.app relaunches itself with a NEW PID when switching Google accounts!
         // Poll until the new process (or new slot) is up with a ready window, AXTextArea, and model selector.
-        let deadline = Date().addingTimeInterval(15.0)
+        // If Gemini.app exits without self-relaunching, auto-relaunch it into the newly written account_config slot.
+        let deadline = Date().addingTimeInterval(18.0)
         var sawNewPidOrSlot = false
+        var absentTicks = 0
+        var relaunchedOnce = false
         while Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.3)
+            Thread.sleep(forTimeInterval: 0.35)
             let curSlot = activeUserSlot()
-            guard let liveApp = runningGeminiApp(), !liveApp.isTerminated else { continue }
+            guard let liveApp = runningGeminiApp(), !liveApp.isTerminated else {
+                absentTicks += 1
+                if absentTicks >= 6 && !relaunchedOnce {
+                    relaunchedOnce = true
+                    _ = launchGeminiAppIfInstalled()
+                }
+                continue
+            }
+            absentTicks = 0
             if liveApp.processIdentifier != oldPid || curSlot != slotBefore {
                 sawNewPidOrSlot = true
             }
@@ -670,7 +731,7 @@ func switchGeminiAccount(_ app: NSRunningApplication, _ axApp: AXUIElement, _ wi
             let hasInput = curNodes.contains(where: { $0.role == "AXTextArea" && $0.settable })
             let hasSelector = curNodes.contains(where: { $0.id == "tab_stop_model_selector" && !$0.desc.isEmpty })
             if hasInput && hasSelector {
-                Thread.sleep(forTimeInterval: 0.5)
+                Thread.sleep(forTimeInterval: 1.0)
                 if keepMinimized {
                     _ = axSetBool(liveWin, kAXMinimizedAttribute, true)
                 }
