@@ -7,7 +7,7 @@ import Foundation
 // Never modifies Gemini.app, never reads credentials/tokens, never decrypts ChatInfo2.store.
 
 let bundleId = "com.google.GeminiMacOS"
-let cliVersion = "0.3.3"
+let cliVersion = "0.4.0"
 
 // MARK: - AX Helpers
 
@@ -366,8 +366,66 @@ func logHasCompletionSince(_ path: String?, offset: UInt64) -> Bool {
     return false
 }
 
-func runSqlite(_ sql: String) -> String {
-    let dbPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini/user1/ChatInfo2.store")
+func axPoint(_ el: AXUIElement) -> CGPoint? {
+    guard let v: AnyObject = axAttr(el, kAXPositionAttribute) else { return nil }
+    var p = CGPoint.zero
+    return AXValueGetValue(v as! AXValue, .cgPoint, &p) ? p : nil
+}
+
+func axSize(_ el: AXUIElement) -> CGSize? {
+    guard let v: AnyObject = axAttr(el, kAXSizeAttribute) else { return nil }
+    var s = CGSize.zero
+    return AXValueGetValue(v as! AXValue, .cgSize, &s) ? s : nil
+}
+
+func sendEscapeKey() {
+    let src = CGEventSource(stateID: .hidSystemState)
+    CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: true)?.post(tap: .cghidEventTap)
+    CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: false)?.post(tap: .cghidEventTap)
+    Thread.sleep(forTimeInterval: 0.15)
+}
+
+func activeUserSlot() -> String {
+    let cfgPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/com.google.GeminiMacOS/account_config")
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: cfgPath)) {
+        // Protobuf field 4 (wire type 2 = 0x22) holds the active user slot string (e.g. "user1", "user2")
+        let bytes = [UInt8](data)
+        var i = 0
+        while i + 2 < bytes.count {
+            if bytes[i] == 0x22 {
+                let len = Int(bytes[i + 1])
+                if len > 0 && len <= 32 && i + 2 + len <= bytes.count {
+                    if let s = String(bytes: bytes[(i + 2)..<(i + 2 + len)], encoding: .utf8),
+                       s.hasPrefix("user") {
+                        return s
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    return "user1"
+}
+
+func allUserSlots() -> [String] {
+    let base = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini")
+    guard let entries = try? FileManager.default.contentsOfDirectory(atPath: base) else {
+        return [activeUserSlot()]
+    }
+    let slots = entries.filter { $0.hasPrefix("user") }.sorted()
+    let active = activeUserSlot()
+    var ordered: [String] = []
+    if slots.contains(active) { ordered.append(active) }
+    for s in slots where s != active { ordered.append(s) }
+    return ordered.isEmpty ? [active] : ordered
+}
+
+func dbPathForSlot(_ slot: String) -> String {
+    (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini/\(slot)/ChatInfo2.store")
+}
+
+func runSqlite(_ sql: String, slot: String? = nil) -> String {
+    let dbPath = dbPathForSlot(slot ?? activeUserSlot())
     guard FileManager.default.fileExists(atPath: dbPath) else { return "" }
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
@@ -392,12 +450,176 @@ func latestDbChatId() -> String? {
 
 func robinIdForChat(_ chatId: String) -> String? {
     let safe = chatId.replacingOccurrences(of: "'", with: "")
-    let s = runSqlite("SELECT ZROBINCONVERSATIONID FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID = '\(safe)' LIMIT 1;")
-    return s.isEmpty ? nil : s
+    for slot in allUserSlots() {
+        let s = runSqlite("SELECT ZROBINCONVERSATIONID FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID = '\(safe)' LIMIT 1;", slot: slot)
+        if !s.isEmpty { return s }
+    }
+    return nil
 }
 
 func totalDbChatsCount() -> Int {
     Int(runSqlite("SELECT COUNT(*) FROM ZCHATINFOSTOREDMODEL WHERE ZROBINCONVERSATIONID IS NOT NULL AND ZROBINCONVERSATIONID != '';")) ?? 0
+}
+
+// MARK: - Multi-Account Discovery & Switching
+
+func findAccountMenuButton(_ win: AXUIElement) -> Node? {
+    let all = fastNodesOf(win)
+    return all.first(where: {
+        $0.role == "AXMenuButton" && (
+            $0.desc.lowercased().contains("аккаунт") ||
+            $0.desc.lowercased().contains("account")
+        )
+    })
+}
+
+func findOpenMenu(_ root: AXUIElement, depth: Int = 0) -> AXUIElement? {
+    if depth > 10 { return nil }
+    let role: String = axAttr(root, kAXRoleAttribute) ?? ""
+    if role == "AXMenu" { return root }
+    let kids: [AXUIElement] = axAttr(root, kAXChildrenAttribute) ?? []
+    for k in kids {
+        if let found = findOpenMenu(k, depth: depth + 1) { return found }
+    }
+    return nil
+}
+
+func readAccountMenu(_ app: NSRunningApplication, _ axApp: AXUIElement, _ win: AXUIElement) -> (current: String, accounts: [String], itemByEmail: [String: AXUIElement])? {
+    app.activate(options: [])
+    Thread.sleep(forTimeInterval: 0.25)
+    guard let btn = findAccountMenuButton(win),
+          let pos = axPoint(btn.el),
+          let sz = axSize(btn.el) else { return nil }
+
+    let cx = pos.x + sz.width / 2
+    let cy = pos.y + sz.height / 2
+    let src = CGEventSource(stateID: .hidSystemState)
+    CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: CGPoint(x: cx, y: cy), mouseButton: .left)?.post(tap: .cghidEventTap)
+    CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: CGPoint(x: cx, y: cy), mouseButton: .left)?.post(tap: .cghidEventTap)
+
+    var menu: AXUIElement? = nil
+    let deadline = Date().addingTimeInterval(1.5)
+    while Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.12)
+        if let m = findOpenMenu(win) ?? findOpenMenu(axApp) {
+            menu = m
+            break
+        }
+    }
+    guard let m = menu else {
+        sendEscapeKey()
+        return nil
+    }
+
+    let items: [AXUIElement] = axAttr(m, kAXChildrenAttribute) ?? []
+    var currentEmail = ""
+    var accounts: [String] = []
+    var itemByEmail: [String: AXUIElement] = [:]
+
+    for item in items {
+        let title: String = (axAttr(item, kAXTitleAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if title.contains("@") {
+            currentEmail = title
+            let subMenus: [AXUIElement] = axAttr(item, kAXChildrenAttribute) ?? []
+            if let sub = subMenus.first {
+                let subItems: [AXUIElement] = axAttr(sub, kAXChildrenAttribute) ?? []
+                for si in subItems {
+                    let st: String = (axAttr(si, kAXTitleAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if st.contains("@") {
+                        accounts.append(st)
+                        itemByEmail[st.lowercased()] = si
+                    }
+                }
+            }
+        }
+    }
+    if accounts.isEmpty && !currentEmail.isEmpty {
+        accounts = [currentEmail]
+    }
+    return (currentEmail, accounts, itemByEmail)
+}
+
+func listGeminiAccounts(_ app: NSRunningApplication, _ axApp: AXUIElement, _ win: AXUIElement, keepMinimized: Bool) -> (Bool, String, [String], String, String?) {
+    return withPopoverReady(win, keepMinimized: keepMinimized) {
+        guard let info = readAccountMenu(app, axApp, win) else {
+            return (false, "", [], activeUserSlot(), "Could not open Gemini.app account menu.")
+        }
+        sendEscapeKey()
+        return (true, info.current, info.accounts, activeUserSlot(), nil)
+    }
+}
+
+func switchGeminiAccount(_ app: NSRunningApplication, _ axApp: AXUIElement, _ win: AXUIElement, targetEmail: String, expectedSlot: String?, keepMinimized: Bool) -> (Bool, Bool, String, String, [String], String, String?) {
+    let slotBefore = activeUserSlot()
+    if let exp = expectedSlot, !exp.isEmpty, exp == slotBefore {
+        return (true, false, targetEmail, targetEmail, [], slotBefore, nil)
+    }
+
+    return withPopoverReady(win, keepMinimized: keepMinimized) {
+        guard let info = readAccountMenu(app, axApp, win) else {
+            return (false, false, "", "", [], activeUserSlot(), "Could not open Gemini.app account menu.")
+        }
+        let targetKey = targetEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if info.current.lowercased() == targetKey {
+            sendEscapeKey()
+            return (true, false, info.current, info.current, info.accounts, activeUserSlot(), nil)
+        }
+        guard let targetItem = info.itemByEmail[targetKey] else {
+            sendEscapeKey()
+            return (false, false, info.current, info.current, info.accounts, activeUserSlot(), "Account '\(targetEmail)' not found in Gemini.app (available: \(info.accounts.joined(separator: ", "))).")
+        }
+
+        let sidebarBefore = sidebarChatIds(win)
+        let ok = axPress(targetItem)
+        guard ok else {
+            sendEscapeKey()
+            return (false, false, info.current, info.current, info.accounts, activeUserSlot(), "AXPress failed for account '\(targetEmail)'.")
+        }
+
+        // Wait for slot or sidebar to reflect the switched account and input area to become ready
+        let deadline = Date().addingTimeInterval(6.0)
+        var slotChanged = false
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.25)
+            let curSlot = activeUserSlot()
+            if curSlot != slotBefore {
+                slotChanged = true
+            }
+            let curNodes = fastNodesOf(win)
+            let hasInput = curNodes.contains(where: { $0.role == "AXTextArea" && $0.settable })
+            let curSidebar = sidebarChatIds(win)
+            if (slotChanged || curSidebar != sidebarBefore) && hasInput {
+                Thread.sleep(forTimeInterval: 0.5)
+                break
+            }
+        }
+        return (true, true, info.current, targetEmail, info.accounts, activeUserSlot(), nil)
+    }
+}
+
+func isRateLimitResponse(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty || trimmed.count > 650 { return false }
+    let low = trimmed.lowercased()
+    let patterns = [
+        "you've reached your limit",
+        "you have reached your limit",
+        "reached the limit",
+        "usage limit",
+        "rate limit",
+        "quota exceeded",
+        "too many requests",
+        "limit resets",
+        "вы достигли лимита",
+        "достигнут лимит",
+        "превышен лимит",
+        "исчерпан лимит",
+        "лимит запросов",
+        "лимит использования",
+        "попробуйте снова позже",
+        "try again later"
+    ]
+    return patterns.contains(where: { low.contains($0) })
 }
 
 // MARK: - Chat Switching (Direct -> O(1) Search -> Sidebar Scroll)
@@ -670,6 +892,8 @@ struct Config {
     var command = "status"
     var model: String? = nil
     var effort: String? = nil
+    var account: String? = nil
+    var expectedSlot: String? = nil
     var newChat = false
     var tempChat = false
     var chatId: String? = nil
@@ -701,6 +925,10 @@ func parseArgs() -> Config {
             i += 1; if i < args.count { cfg.model = args[i] }
         case "--effort", "-e":
             i += 1; if i < args.count { cfg.effort = args[i] }
+        case "--account", "-a":
+            i += 1; if i < args.count { cfg.account = args[i] }
+        case "--expected-slot":
+            i += 1; if i < args.count { cfg.expectedSlot = args[i] }
         case "--new-chat":
             cfg.newChat = true
         case "--temp-chat":
@@ -734,6 +962,8 @@ func parseArgs() -> Config {
               version  Print CLI version
               status   Check Accessibility, Gemini.app window, active model, and chat counts
               models   List available models and reasoning levels
+              accounts List signed-in Google accounts in Gemini.app
+              switch-account <email>  Switch active Google account in Gemini.app
               chats    Show visible sidebar chats vs total SQLite chats
               cancel   Press stop_button in Gemini.app if a response is generating
               send     Send a prompt in Gemini.app Ask mode and return the Markdown response
@@ -741,6 +971,8 @@ func parseArgs() -> Config {
             Options:
               -m, --model <auto|hydrogen|neon|carbon>   Select model
               -e, --effort <low|medium|high>            Select reasoning effort
+              -a, --account <email>                     Ensure this Google account is active before sending
+              --expected-slot <userN>                   Skip UI menu check if active slot already matches
               --new-chat                                Start a new chat before sending
               --temp-chat                               Use temporary chat
               --chat <chat_uuid>                        Switch to existing chat by UUID
@@ -814,7 +1046,9 @@ case "status":
         "selector": sel,
         "responses": copies,
         "chatsVisible": visChats,
-        "chatsTotal": dbTotal
+        "chatsTotal": dbTotal,
+        "userSlot": activeUserSlot(),
+        "userSlots": allUserSlots()
     ]
     if cfg.jsonOut {
         printJson(payload)
@@ -869,9 +1103,74 @@ case "models":
         for e in efforts { print("  - \(e)") }
     }
 
+case "accounts":
+    let (app, axApp, win) = requireGeminiWindow(jsonOut: cfg.jsonOut)
+    closeSearchOverlay(axApp)
+    let (ok, current, accounts, slot, errMsg) = listGeminiAccounts(app, axApp, win, keepMinimized: cfg.keepMinimized)
+    if !ok {
+        failJson("accounts_failed", errMsg ?? "Failed to read accounts", jsonOut: cfg.jsonOut, exitCode: 2)
+    }
+    if cfg.jsonOut {
+        printJson([
+            "ok": true,
+            "current": current,
+            "accounts": accounts,
+            "userSlot": slot,
+            "userSlots": allUserSlots()
+        ])
+    } else {
+        print("Current: \(current) (\(slot))")
+        for a in accounts { print("  - \(a)") }
+    }
+
+case "switch-account":
+    let (app, axApp, win) = requireGeminiWindow(jsonOut: cfg.jsonOut)
+    closeSearchOverlay(axApp)
+    let target = cfg.account ?? cfg.prompt ?? ""
+    if target.isEmpty {
+        failJson("missing_account", "Provide an account email (switch-account <email> or --account <email>).", jsonOut: cfg.jsonOut, exitCode: 2)
+    }
+    let (ok, switched, previous, current, accounts, slot, errMsg) = switchGeminiAccount(
+        app, axApp, win,
+        targetEmail: target,
+        expectedSlot: cfg.expectedSlot,
+        keepMinimized: cfg.keepMinimized
+    )
+    if !ok {
+        failJson("account_switch_failed", errMsg ?? "Failed to switch account", jsonOut: cfg.jsonOut, exitCode: 3)
+    }
+    if cfg.jsonOut {
+        printJson([
+            "ok": true,
+            "switched": switched,
+            "previous": previous,
+            "current": current,
+            "accounts": accounts,
+            "userSlot": slot
+        ])
+    } else {
+        print("switched=\(switched) previous=\(previous) current=\(current) slot=\(slot)")
+    }
+
 case "send":
     let (app, axApp, win) = requireGeminiWindow(jsonOut: cfg.jsonOut)
     closeSearchOverlay(axApp)
+
+    var activeAccountEmail = cfg.account ?? ""
+    var accountSwitched = false
+    if let targetAcc = cfg.account, !targetAcc.isEmpty {
+        let (accOk, switched, _, resolvedEmail, _, _, accErr) = switchGeminiAccount(
+            app, axApp, win,
+            targetEmail: targetAcc,
+            expectedSlot: cfg.expectedSlot,
+            keepMinimized: cfg.keepMinimized
+        )
+        if !accOk {
+            failJson("account_switch_failed", accErr ?? "Failed to switch to account \(targetAcc)", jsonOut: cfg.jsonOut, exitCode: 3)
+        }
+        activeAccountEmail = resolvedEmail.isEmpty ? targetAcc : resolvedEmail
+        accountSwitched = switched
+    }
 
     var promptText = ""
     if let pf = cfg.promptFile {
@@ -1003,6 +1302,10 @@ case "send":
     if cfg.jsonOut {
         printJson([
             "ok": true,
+            "account": activeAccountEmail,
+            "accountSwitched": accountSwitched,
+            "userSlot": activeUserSlot(),
+            "rateLimited": isRateLimitResponse(responseText),
             "chatId": resolvedChatId ?? "",
             "robinId": resolvedRobinId,
             "switchMethod": switchMethod,

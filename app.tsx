@@ -3,7 +3,7 @@ import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
 import type { HostEntry } from "./contract";
 import type { rpcContract } from "./server";
 
-type Refresh = "none" | "models";
+type Refresh = "none" | "models" | "accounts" | "reset-cooldowns";
 
 function Row({ label, value, bad }: { label: string; value: string; bad?: boolean }) {
   return (
@@ -49,6 +49,10 @@ function HostCard({
       <Row label="Window minimized" value={yn(st.minimized)} />
       <Row label="Active selector" value={st.activeSelector ?? "unknown"} />
       <Row
+        label="Active account"
+        value={st.activeAccount ? `${st.activeAccount}${st.userSlot ? ` (${st.userSlot})` : ""}` : st.userSlot ?? "unknown"}
+      />
+      <Row
         label="Chats (visible / SQLite)"
         value={
           st.chatsVisible !== null || st.chatsTotal !== null
@@ -56,6 +60,29 @@ function HostCard({
             : "unknown"
         }
       />
+      {st.accounts.length > 0 ? (
+        <div className="mt-2 rounded border p-2">
+          <div className="mb-1 text-xs font-medium text-muted-foreground">
+            Account pool ({st.accounts.length})
+          </div>
+          {st.accounts.map((acc) => {
+            const cooling = acc.cooldownUntil > Date.now();
+            const minsLeft = cooling ? Math.max(1, Math.ceil((acc.cooldownUntil - Date.now()) / 60000)) : 0;
+            return (
+              <Row
+                key={acc.email}
+                label={`${acc.email}${acc.slot ? ` (${acc.slot})` : ""}`}
+                value={
+                  cooling
+                    ? `cooldown ${minsLeft}m · ${acc.turns} turns / ${acc.sessions} chats`
+                    : `ready · ${acc.turns} turns / ${acc.sessions} chats`
+                }
+                bad={cooling}
+              />
+            );
+          })}
+        </div>
+      ) : null}
       {st.models.length > 0 ? <Row label="Models" value={st.models.join(" · ")} /> : null}
       {st.efforts.length > 0 ? <Row label="Reasoning levels" value={st.efforts.join(" · ")} /> : null}
       {st.problems.map((p) => (
@@ -63,7 +90,15 @@ function HostCard({
           {p}
         </div>
       ))}
-      <div className="mt-2 flex gap-2">
+      <div className="mt-2 flex flex-wrap gap-2">
+        <button
+          type="button"
+          className="rounded border px-2 py-1 text-sm"
+          disabled={busy || !st.supportedPlatform}
+          onClick={() => onRefresh("accounts", h.hostId)}
+        >
+          Refresh accounts
+        </button>
         <button
           type="button"
           className="rounded border px-2 py-1 text-sm"
@@ -72,6 +107,16 @@ function HostCard({
         >
           Refresh models &amp; levels
         </button>
+        {st.accounts.some((a) => a.cooldownUntil > Date.now()) ? (
+          <button
+            type="button"
+            className="rounded border px-2 py-1 text-sm"
+            disabled={busy || !st.supportedPlatform}
+            onClick={() => onRefresh("reset-cooldowns", h.hostId)}
+          >
+            Reset cooldowns
+          </button>
+        ) : null}
       </div>
     </div>
   );

@@ -54,6 +54,7 @@ function startAcp(extraEnv = {}) {
   }
 
   async function close() {
+    if (child.exitCode !== null || child.signalCode !== null) return;
     child.stdin.end();
     await new Promise((r) => child.once("close", r));
   }
@@ -107,9 +108,10 @@ test("ACP initialize, model/effort switching, multi-turn continuation, and sessi
     });
     assert.equal(rAuto.stopReason, "end_turn");
     const cliCalls = fs.readFileSync(mockLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    assert.equal(cliCalls[0].cmd, "send");
-    assert.ok(cliCalls[0].args.includes("auto"));
-    assert.equal(cliCalls[0].args.includes("--effort"), false);
+    const sendCall = cliCalls.find((c) => c.cmd === "send");
+    assert.ok(sendCall, "expected a send CLI call");
+    assert.ok(sendCall.args.includes("auto"));
+    assert.equal(sendCall.args.includes("--effort"), false);
 
     // Switching to hydrogen exposes only medium/high and rejects low
     const hydCfg = await acp1.call("session/set_config_option", {
@@ -173,6 +175,7 @@ test("ACP initialize, model/effort switching, multi-turn continuation, and sessi
       await acp2.close();
     }
   } finally {
+    await acp1.close().catch(() => {});
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -394,5 +397,148 @@ test("Pure helper exports work cross-platform (skills parsing, JSON parser, path
     assert.match(cmdPreamble, /mcphub_search/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("multi-account pooler rotates round-robin, least-used, detects rate limits, and fails over cleanly", async () => {
+  const mod = await import("../bin/gemini-app-acp.mjs");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ga-pool-test-"));
+  const poolFile = path.join(tmpDir, "account-pool.json");
+  try {
+    const pool = mod.createEmptyPool();
+    const t0 = 1_700_000_000_000;
+    mod.syncDiscoveredAccounts(pool, ["a@gmail.com", "b@gmail.com", "c@gmail.com"], {
+      currentEmail: "a@gmail.com",
+      userSlot: "user1",
+      now: t0,
+    });
+    assert.equal(pool.slotToEmail.user1, "a@gmail.com");
+    assert.deepEqual(Object.keys(pool.accounts), ["a@gmail.com", "b@gmail.com", "c@gmail.com"]);
+
+    // Round-robin cycles evenly across all 3 accounts
+    assert.equal(mod.selectPoolAccount(pool, { strategy: "round-robin", now: t0 }).email, "a@gmail.com");
+    assert.equal(mod.selectPoolAccount(pool, { strategy: "round-robin", now: t0 }).email, "b@gmail.com");
+    assert.equal(mod.selectPoolAccount(pool, { strategy: "round-robin", now: t0 }).email, "c@gmail.com");
+    assert.equal(mod.selectPoolAccount(pool, { strategy: "round-robin", now: t0 }).email, "a@gmail.com");
+
+    // Rate-limit detection (EN + RU short notices, no false positive on long articles)
+    assert.equal(mod.detectRateLimitMessage("You've reached your limit for Gemini 4 Neon. Try again later."), true);
+    assert.equal(mod.detectRateLimitMessage("Вы достигли лимита запросов. Попробуйте снова позже."), true);
+    assert.equal(mod.detectRateLimitMessage("This is a long article about rate limit patterns. " + "word ".repeat(200)), false);
+
+    // Rate-limiting account 'b' skips it during round-robin and failover
+    mod.markAccountRateLimited(pool, "b@gmail.com", 30, "usage limit", t0);
+    assert.equal(mod.selectPoolAccount(pool, { strategy: "round-robin", now: t0 + 1000 }).email, "c@gmail.com");
+    assert.equal(mod.selectPoolAccount(pool, { strategy: "round-robin", now: t0 + 2000 }).email, "a@gmail.com");
+
+    // Cooldown expires after 30 minutes and account 'b' returns to rotation
+    assert.equal(mod.selectPoolAccount(pool, { strategy: "round-robin", now: t0 + 31 * 60_000 }).email, "b@gmail.com");
+
+    // Least-used strategy picks the account with fewest turns
+    mod.markAccountUsed(pool, "a@gmail.com", { isNewSession: true, userSlot: "user1", now: t0 + 10 });
+    mod.markAccountUsed(pool, "a@gmail.com", { now: t0 + 20 });
+    mod.markAccountUsed(pool, "b@gmail.com", { isNewSession: true, userSlot: "user2", now: t0 + 30 });
+    assert.equal(mod.selectPoolAccount(pool, { strategy: "least-used", now: t0 + 31 * 60_000 }).email, "c@gmail.com");
+
+    // Persistence round-trip preserves counts, slots, and cooldowns
+    mod.saveAccountPool(pool, poolFile);
+    const reloaded = mod.loadAccountPool(poolFile);
+    assert.equal(reloaded.accounts["a@gmail.com"].turns, 2);
+    assert.equal(reloaded.accounts["a@gmail.com"].sessions, 1);
+    assert.equal(reloaded.slotToEmail.user2, "b@gmail.com");
+
+    // All rate-limited returns allRateLimited=true + earliest nextAvailableAt
+    mod.markAccountRateLimited(reloaded, "a@gmail.com", 20, "limit", t0);
+    mod.markAccountRateLimited(reloaded, "b@gmail.com", 10, "limit", t0);
+    mod.markAccountRateLimited(reloaded, "c@gmail.com", 30, "limit", t0);
+    const exhausted = mod.selectPoolAccount(reloaded, { strategy: "round-robin", now: t0 + 1000 });
+    assert.equal(exhausted.email, null);
+    assert.equal(exhausted.allRateLimited, true);
+    assert.equal(exhausted.nextAvailableAt, t0 + 10 * 60_000);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ACP end-to-end multi-account rotation, session pinning, and automatic rate-limit failover", async () => {
+  if (process.platform === "win32") return;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ga-acp-pool-e2e-"));
+  const mockLog = path.join(tmpDir, "mock-cli.jsonl");
+  const acp = startAcp({
+    GEMINI_APP_STATE_DIR: tmpDir,
+    GEMINI_APP_ENABLE_TOOLS: "0",
+    GEMINI_APP_FORWARD_INSTRUCTIONS: "0",
+    GEMINI_APP_POOL_STRATEGY: "round-robin",
+    MOCK_CLI_MODE: "echo",
+    MOCK_CLI_LOG: mockLog,
+    MOCK_CLI_ACCOUNTS: "acc1@gmail.com,acc2@gmail.com",
+  });
+  try {
+    await acp.call("initialize", { protocolVersion: 1 });
+    const s1 = await acp.call("session/new", { cwd: tmpDir, mcpServers: [] });
+    const s2 = await acp.call("session/new", { cwd: tmpDir, mcpServers: [] });
+
+    await acp.call("session/prompt", { sessionId: s1.sessionId, prompt: [{ type: "text", text: "Turn 1 on S1" }] });
+    await acp.call("session/prompt", { sessionId: s2.sessionId, prompt: [{ type: "text", text: "Turn 1 on S2" }] });
+    // Continuation on S1 must stay pinned to acc1@gmail.com
+    await acp.call("session/prompt", { sessionId: s1.sessionId, prompt: [{ type: "text", text: "Turn 2 on S1" }] });
+
+    const sends = fs
+      .readFileSync(mockLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l))
+      .filter((c) => c.cmd === "send");
+    assert.equal(sends.length, 3);
+    const accOf = (c) => c.args[c.args.indexOf("--account") + 1];
+    assert.equal(accOf(sends[0]), "acc1@gmail.com");
+    assert.equal(accOf(sends[1]), "acc2@gmail.com");
+    assert.equal(accOf(sends[2]), "acc1@gmail.com");
+    assert.ok(sends[2].args.includes("--chat"));
+
+    // Verify account-pool.json persisted both accounts and turn counts
+    const pool = JSON.parse(fs.readFileSync(path.join(tmpDir, "account-pool.json"), "utf8"));
+    assert.equal(pool.accounts["acc1@gmail.com"].turns, 2);
+    assert.equal(pool.accounts["acc2@gmail.com"].turns, 1);
+  } finally {
+    await acp.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Test automatic failover when acc1 hits Gemini rate limit
+  const tmpFail = fs.mkdtempSync(path.join(os.tmpdir(), "ga-acp-failover-"));
+  const failLog = path.join(tmpFail, "mock-cli.jsonl");
+  const acpFail = startAcp({
+    GEMINI_APP_STATE_DIR: tmpFail,
+    GEMINI_APP_ENABLE_TOOLS: "0",
+    GEMINI_APP_FORWARD_INSTRUCTIONS: "0",
+    GEMINI_APP_POOL_STRATEGY: "round-robin",
+    MOCK_CLI_MODE: "echo",
+    MOCK_CLI_LOG: failLog,
+    MOCK_CLI_ACCOUNTS: "acc1@gmail.com,acc2@gmail.com",
+    MOCK_CLI_RATE_LIMIT_ACCOUNT: "acc1@gmail.com",
+  });
+  try {
+    await acpFail.call("initialize", { protocolVersion: 1 });
+    const s = await acpFail.call("session/new", { cwd: tmpFail, mcpServers: [] });
+    const r = await acpFail.call("session/prompt", { sessionId: s.sessionId, prompt: [{ type: "text", text: "Need failover" }] });
+    assert.equal(r.stopReason, "end_turn");
+
+    const sends = fs
+      .readFileSync(failLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l))
+      .filter((c) => c.cmd === "send");
+    assert.equal(sends.length, 2);
+    assert.equal(sends[0].args[sends[0].args.indexOf("--account") + 1], "acc1@gmail.com");
+    assert.equal(sends[1].args[sends[1].args.indexOf("--account") + 1], "acc2@gmail.com");
+
+    const pool = JSON.parse(fs.readFileSync(path.join(tmpFail, "account-pool.json"), "utf8"));
+    assert.ok(pool.accounts["acc1@gmail.com"].cooldownUntil > Date.now());
+    assert.equal(pool.accounts["acc2@gmail.com"].turns, 1);
+  } finally {
+    await acpFail.close().catch(() => {});
+    fs.rmSync(tmpFail, { recursive: true, force: true });
   }
 });

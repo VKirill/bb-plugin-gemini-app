@@ -15,7 +15,16 @@ function flag(name) {
 }
 
 if (cmd === "status") {
-  console.log(JSON.stringify({ ok: true, accessibility: true, running: true, minimized: true, selector: "Hydrogen, выбрать модель", chatsVisible: 10, chatsTotal: 10 }));
+  console.log(JSON.stringify({ ok: true, accessibility: true, running: true, minimized: true, selector: "Hydrogen, выбрать модель", chatsVisible: 10, chatsTotal: 10, userSlot: "user1", userSlots: ["user1", "user2"] }));
+  process.exit(0);
+}
+
+if (cmd === "accounts") {
+  const accounts = (process.env.MOCK_CLI_ACCOUNTS || "acc1@gmail.com,acc2@gmail.com")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  console.log(JSON.stringify({ ok: true, current: accounts[0] || "", accounts, userSlot: "user1", userSlots: accounts.map((_, i) => `user${i + 1}`) }));
   process.exit(0);
 }
 
@@ -31,8 +40,23 @@ if (cmd === "send") {
   const effort = flag("--effort") || "medium";
   const chat = flag("--chat");
   const hint = flag("--search-hint");
+  const account = flag("--account") || "acc1@gmail.com";
   const isNew = args.includes("--new-chat");
   const mode = process.env.MOCK_CLI_MODE || "echo";
+
+  const rateLimitAccount = (process.env.MOCK_CLI_RATE_LIMIT_ACCOUNT || "").trim().toLowerCase();
+  if (rateLimitAccount && account.toLowerCase() === rateLimitAccount) {
+    console.log(JSON.stringify({
+      ok: true,
+      account,
+      userSlot: "user1",
+      rateLimited: true,
+      chatId: "",
+      robinId: "",
+      text: "You've reached your limit for Gemini 4 Neon. Try again later.",
+    }));
+    process.exit(0);
+  }
 
   let text = `MOCK[${model}/${effort}/${isNew ? "new" : `cont:${chat}:${hint || ""}`}] ${prompt.slice(0, 140)}`;
 
@@ -61,8 +85,13 @@ if (cmd === "send") {
   const chatId = chat || "c_mock_001";
   const robinId = "c_robin_001";
   const turnIndex = chat ? 2 : 1;
+  const accounts = (process.env.MOCK_CLI_ACCOUNTS || "acc1@gmail.com,acc2@gmail.com").split(",").map((s) => s.trim());
+  const slotIdx = Math.max(0, accounts.findIndex((a) => a.toLowerCase() === account.toLowerCase()));
   console.log(JSON.stringify({
     ok: true,
+    account,
+    userSlot: `user${slotIdx + 1}`,
+    rateLimited: false,
     chatId,
     robinId,
     switchMethod: isNew ? "new-chat" : `switched via search (gemini_search_row_${robinId})`,

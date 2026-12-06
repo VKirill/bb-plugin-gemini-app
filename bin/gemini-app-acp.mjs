@@ -16,11 +16,12 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.3.7";
+export const VERSION = "0.4.0";
 
 const HOME = os.homedir();
 const STATE_DIR = process.env.GEMINI_APP_STATE_DIR || path.join(HOME, ".gemini-app-bridge");
 const SESSIONS_FILE = process.env.GEMINI_APP_SESSIONS || path.join(STATE_DIR, "acp-sessions.json");
+const POOL_FILE = process.env.GEMINI_APP_POOL_FILE || path.join(STATE_DIR, "account-pool.json");
 const LOCK_FILE = process.env.GEMINI_APP_LOCK_FILE || path.join(STATE_DIR, "window.lock");
 const PROMPT_DIR = path.join(STATE_DIR, "acp-prompts");
 const GDRIVE_ROOT = path.join(HOME, "Library", "CloudStorage", "GoogleDrive-ki.vechkasov@gmail.com", "Мой диск");
@@ -106,6 +107,14 @@ const KEEP_MINIMIZED = process.env.GEMINI_APP_KEEP_MINIMIZED !== "0";
 const TURN_TIMEOUT_S = Math.max(30, Number(process.env.GEMINI_APP_TURN_TIMEOUT || 300));
 const QUEUE_TIMEOUT_MS = Math.max(5, Number(process.env.GEMINI_APP_QUEUE_TIMEOUT || 900)) * 1000;
 const REFUSAL_RETRIES = Math.max(0, Math.min(3, Number(process.env.GEMINI_APP_REFUSAL_RETRIES ?? 1)));
+const POOL_STRATEGY_RAW = (process.env.GEMINI_APP_POOL_STRATEGY || "round-robin").trim().toLowerCase();
+const POOL_STRATEGY = ["round-robin", "least-used", "pinned"].includes(POOL_STRATEGY_RAW)
+  ? POOL_STRATEGY_RAW
+  : "round-robin";
+const PINNED_ACCOUNT = (process.env.GEMINI_APP_PINNED_ACCOUNT || "").trim().toLowerCase();
+const ACCOUNT_COOLDOWN_MINUTES = Math.max(1, Math.min(720, Number(process.env.GEMINI_APP_COOLDOWN_MINUTES || 30)));
+const FAILOVER_ON_LIMIT = process.env.GEMINI_APP_FAILOVER_ON_LIMIT !== "0";
+const POOL_DISCOVERY_TTL_MS = 10 * 60 * 1000;
 
 const sessions = new Map();
 
@@ -1049,6 +1058,7 @@ function saveSession(s) {
     fs.mkdirSync(STATE_DIR, { recursive: true });
     const store = loadStore();
     store[s.id] = {
+      account: s.account || null,
       chatId: s.chatId,
       robinId: s.robinId || null,
       searchHint: s.searchHint || null,
@@ -1061,6 +1071,8 @@ function saveSession(s) {
       inlinedSkills: [...(s.inlinedSkills || [])],
       attachedPaths: [...(s.attachedPaths || [])],
       toolsPreambleSent: Boolean(s.toolsPreambleSent),
+      lastUserPrompt: s.lastUserPrompt || null,
+      lastAssistantSnippet: s.lastAssistantSnippet || null,
       at: Date.now(),
     };
     const keep = Object.entries(store)
@@ -1111,6 +1123,7 @@ function newSession(id, cwd) {
   const s = {
     id,
     cwd: cwd || HOME,
+    account: null,
     chatId: null,
     robinId: null,
     searchHint: null,
@@ -1122,6 +1135,8 @@ function newSession(id, cwd) {
     inlinedSkills: new Set(),
     attachedPaths: new Set(),
     toolsPreambleSent: false,
+    lastUserPrompt: null,
+    lastAssistantSnippet: null,
     active: false,
     cancelled: false,
     child: null,
@@ -1275,74 +1290,442 @@ async function withPromptFile(text, fn) {
   }
 }
 
-async function sendSingleGeminiTurn(s, modelObj, promptText) {
-  const isContinuation = Boolean(s.chatId);
-  const baseArgs = [
-    "send",
-    "--model", modelObj.cliArg,
-    ...(modelObj.supportsEffort === false ? [] : ["--effort", normalizeEffortForModel(modelObj.value, s.effort)]),
-    "--timeout", String(TURN_TIMEOUT_S),
-    "--refusal-retries", String(REFUSAL_RETRIES),
-    "--json",
-  ];
-  if (!KEEP_MINIMIZED) baseArgs.push("--no-minimize");
+// ---------------------------------------------------------------- multi-account pooler
 
-  // Fast-path: if Gemini.app is ALREADY open on this exact session's chat windowTitle,
-  // skip --chat switching (avoids sidebar sync lag on newly created chats & saves ~2s per round).
-  let alreadyOpenOnChat = false;
-  if (isContinuation && s.windowTitle && s.windowTitle.length > 8 && !/^Gemini\s*$/i.test(s.windowTitle)) {
-    try {
-      const st = await runCli(null, ["status", "--json"], 10000);
-      if (st?.data?.ok && st.data.windowTitle === s.windowTitle) {
+const RATE_LIMIT_PATTERNS = [
+  "you've reached your limit",
+  "you have reached your limit",
+  "reached the limit",
+  "usage limit",
+  "rate limit",
+  "quota exceeded",
+  "too many requests",
+  "limit resets",
+  "вы достигли лимита",
+  "достигнут лимит",
+  "превышен лимит",
+  "исчерпан лимит",
+  "лимит запросов",
+  "лимит использования",
+  "попробуйте снова позже",
+  "try again later",
+];
+
+export function detectRateLimitMessage(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed || trimmed.length > 650) return false;
+  const low = trimmed.toLowerCase();
+  return RATE_LIMIT_PATTERNS.some((p) => low.includes(p));
+}
+
+export function createEmptyPool() {
+  return {
+    version: 1,
+    discoveredAt: 0,
+    lastPickedIndex: -1,
+    activeEmail: null,
+    slotToEmail: {},
+    accounts: {},
+  };
+}
+
+export function loadAccountPool(poolFile = POOL_FILE) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(poolFile, "utf8"));
+    if (raw && typeof raw === "object") {
+      return {
+        version: 1,
+        discoveredAt: Number(raw.discoveredAt || 0),
+        lastPickedIndex: Number.isInteger(raw.lastPickedIndex) ? raw.lastPickedIndex : -1,
+        activeEmail: typeof raw.activeEmail === "string" ? raw.activeEmail : null,
+        slotToEmail: raw.slotToEmail && typeof raw.slotToEmail === "object" ? { ...raw.slotToEmail } : {},
+        accounts: raw.accounts && typeof raw.accounts === "object" ? { ...raw.accounts } : {},
+      };
+    }
+  } catch {}
+  return createEmptyPool();
+}
+
+export function saveAccountPool(pool, poolFile = POOL_FILE) {
+  try {
+    fs.mkdirSync(path.dirname(poolFile), { recursive: true });
+    const tmp = `${poolFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(pool, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, poolFile);
+  } catch (e) {
+    log("failed to save account pool:", String(e));
+  }
+}
+
+export function syncDiscoveredAccounts(pool, discoveredEmails, { currentEmail = null, userSlot = null, now = Date.now() } = {}) {
+  const cleanList = [...new Set(
+    (Array.isArray(discoveredEmails) ? discoveredEmails : [])
+      .map((e) => String(e || "").trim().toLowerCase())
+      .filter((e) => e.includes("@")),
+  )];
+  const nextAccounts = {};
+  for (const email of cleanList) {
+    const prev = pool.accounts[email] || {};
+    nextAccounts[email] = {
+      email,
+      slot: typeof prev.slot === "string" ? prev.slot : null,
+      turns: Number(prev.turns || 0),
+      sessions: Number(prev.sessions || 0),
+      lastUsedAt: Number(prev.lastUsedAt || 0),
+      cooldownUntil: Number(prev.cooldownUntil || 0),
+      lastError: typeof prev.lastError === "string" ? prev.lastError : null,
+      rateLimitCount: Number(prev.rateLimitCount || 0),
+    };
+  }
+  pool.accounts = nextAccounts;
+  pool.discoveredAt = now;
+  const cur = currentEmail ? String(currentEmail).trim().toLowerCase() : null;
+  if (cur && nextAccounts[cur]) {
+    pool.activeEmail = cur;
+    if (userSlot) {
+      nextAccounts[cur].slot = userSlot;
+      pool.slotToEmail[userSlot] = cur;
+    }
+  }
+  return pool;
+}
+
+export function selectPoolAccount(pool, options = {}) {
+  const now = options.now ?? Date.now();
+  const strategy = options.strategy || POOL_STRATEGY;
+  const pinnedAccount = (options.pinnedAccount ?? PINNED_ACCOUNT).trim().toLowerCase();
+  const exclude = new Set((options.exclude || []).map((e) => String(e || "").trim().toLowerCase()));
+
+  const ordered = Object.keys(pool.accounts || {});
+  if (ordered.length === 0) return { email: null, allRateLimited: false, nextAvailableAt: 0 };
+
+  const candidates = ordered.filter((email) => !exclude.has(email));
+  if (candidates.length === 0) {
+    return { email: null, allRateLimited: true, nextAvailableAt: 0 };
+  }
+
+  const isHealthy = (email) => Number(pool.accounts[email]?.cooldownUntil || 0) <= now;
+  const healthy = candidates.filter(isHealthy);
+
+  if (healthy.length === 0) {
+    const nextAvailableAt = Math.min(...candidates.map((e) => Number(pool.accounts[e]?.cooldownUntil || now)));
+    return { email: null, allRateLimited: true, nextAvailableAt };
+  }
+
+  if (strategy === "pinned") {
+    const preferred = pinnedAccount || (pool.activeEmail || "").toLowerCase();
+    if (preferred && healthy.includes(preferred)) {
+      return { email: preferred, allRateLimited: false, nextAvailableAt: 0 };
+    }
+    return { email: healthy[0], allRateLimited: false, nextAvailableAt: 0 };
+  }
+
+  if (strategy === "least-used") {
+    const sorted = [...healthy].sort((a, b) => {
+      const aa = pool.accounts[a];
+      const bb = pool.accounts[b];
+      if ((aa.turns || 0) !== (bb.turns || 0)) return (aa.turns || 0) - (bb.turns || 0);
+      if ((aa.sessions || 0) !== (bb.sessions || 0)) return (aa.sessions || 0) - (bb.sessions || 0);
+      return (aa.lastUsedAt || 0) - (bb.lastUsedAt || 0);
+    });
+    const picked = sorted[0];
+    pool.lastPickedIndex = ordered.indexOf(picked);
+    return { email: picked, allRateLimited: false, nextAvailableAt: 0 };
+  }
+
+  // Default: round-robin across all accounts (skipping cooling-down/excluded ones)
+  const start = ((Number.isInteger(pool.lastPickedIndex) ? pool.lastPickedIndex : -1) + 1) % ordered.length;
+  for (let offset = 0; offset < ordered.length; offset++) {
+    const idx = (start + offset) % ordered.length;
+    const email = ordered[idx];
+    if (healthy.includes(email)) {
+      pool.lastPickedIndex = idx;
+      return { email, allRateLimited: false, nextAvailableAt: 0 };
+    }
+  }
+  return { email: healthy[0], allRateLimited: false, nextAvailableAt: 0 };
+}
+
+export function markAccountUsed(pool, email, { isNewSession = false, userSlot = null, now = Date.now() } = {}) {
+  const key = String(email || "").trim().toLowerCase();
+  if (!key) return;
+  if (!pool.accounts[key]) {
+    pool.accounts[key] = {
+      email: key,
+      slot: userSlot || null,
+      turns: 0,
+      sessions: 0,
+      lastUsedAt: 0,
+      cooldownUntil: 0,
+      lastError: null,
+      rateLimitCount: 0,
+    };
+  }
+  const entry = pool.accounts[key];
+  entry.turns = Number(entry.turns || 0) + 1;
+  if (isNewSession) entry.sessions = Number(entry.sessions || 0) + 1;
+  entry.lastUsedAt = now;
+  entry.lastError = null;
+  if (Number(entry.cooldownUntil || 0) <= now) entry.cooldownUntil = 0;
+  if (userSlot) {
+    entry.slot = userSlot;
+    pool.slotToEmail[userSlot] = key;
+  }
+  pool.activeEmail = key;
+}
+
+export function markAccountRateLimited(pool, email, cooldownMinutes = ACCOUNT_COOLDOWN_MINUTES, reason = "rate_limit", now = Date.now()) {
+  const key = String(email || "").trim().toLowerCase();
+  if (!key || !pool.accounts[key]) return;
+  const entry = pool.accounts[key];
+  entry.cooldownUntil = now + Math.max(1, cooldownMinutes) * 60 * 1000;
+  entry.rateLimitCount = Number(entry.rateLimitCount || 0) + 1;
+  entry.lastError = String(reason || "rate_limit").slice(0, 240);
+}
+
+async function ensurePoolDiscovered(pool, statusData = null) {
+  const now = Date.now();
+  const knownCount = Object.keys(pool.accounts || {}).length;
+  const slotCount = Array.isArray(statusData?.userSlots) ? statusData.userSlots.length : 0;
+  const stale = knownCount === 0 || now - (pool.discoveredAt || 0) > POOL_DISCOVERY_TTL_MS || (slotCount > 0 && slotCount !== knownCount);
+  if (!stale) return pool;
+
+  try {
+    const res = await runCli(null, ["accounts", "--json", ...(KEEP_MINIMIZED ? [] : ["--no-minimize"])], 20000);
+    if (res?.data?.ok && Array.isArray(res.data.accounts) && res.data.accounts.length > 0) {
+      syncDiscoveredAccounts(pool, res.data.accounts, {
+        currentEmail: res.data.current || null,
+        userSlot: res.data.userSlot || null,
+        now,
+      });
+      saveAccountPool(pool);
+      log("account pool discovered:", res.data.accounts.join(", "), "active=", res.data.current, "slot=", res.data.userSlot);
+    }
+  } catch (e) {
+    log("account discovery failed (continuing with existing state):", String(e?.message || e));
+  }
+  return pool;
+}
+
+function buildFailoverHandoffPrompt(s, promptText, fromAccount) {
+  const parts = [
+    `[ПЕРЕКЛЮЧЕНИЕ АККАУНТА GEMINI: предыдущий аккаунт ${fromAccount} упёрся в лимит, задача продолжается в новом чате]`,
+    buildToolsPreamble(s.cwd, Object.keys(s.skillsMap || {}).length),
+  ];
+  if (s.lastUserPrompt) {
+    parts.push(`[КРАТКИЙ КОНТЕКСТ ПРЕДЫДУЩЕГО ШАГА]\nПредыдущий запрос: ${String(s.lastUserPrompt).slice(0, 800)}`);
+  }
+  if (s.lastAssistantSnippet) {
+    parts.push(`Предыдущий ответ: ${String(s.lastAssistantSnippet).slice(0, 1200)}\n[/КРАТКИЙ КОНТЕКСТ]`);
+  }
+  parts.push(promptText);
+  return parts.join("\n\n");
+}
+
+async function sendSingleGeminiTurn(s, modelObj, promptText) {
+  const pool = loadAccountPool();
+  let statusData = null;
+  try {
+    const st = await runCli(null, ["status", "--json"], 10000);
+    if (st?.data?.ok) statusData = st.data;
+  } catch {}
+
+  await ensurePoolDiscovered(pool, statusData);
+
+  const triedAccounts = new Set();
+  let currentPromptText = promptText;
+  let isNewSessionAssignment = false;
+
+  if (!s.account) {
+    const picked = selectPoolAccount(pool, { strategy: POOL_STRATEGY, pinnedAccount: PINNED_ACCOUNT });
+    if (picked.email) {
+      s.account = picked.email;
+      isNewSessionAssignment = true;
+      saveAccountPool(pool);
+      saveSession(s);
+    } else if (picked.allRateLimited) {
+      const resetAt = picked.nextAvailableAt ? new Date(picked.nextAvailableAt).toISOString() : "later";
+      throw new AcpError(
+        -32000,
+        `Gemini App Pool: all ${Object.keys(pool.accounts).length} accounts are rate-limited (next available at ${resetAt}).`,
+      );
+    }
+  } else if (
+    FAILOVER_ON_LIMIT &&
+    pool.accounts[s.account] &&
+    Number(pool.accounts[s.account].cooldownUntil || 0) > Date.now()
+  ) {
+    const alt = selectPoolAccount(pool, { strategy: POOL_STRATEGY, exclude: [s.account] });
+    if (alt.email) {
+      const prevAcc = s.account;
+      update(s.id, {
+        sessionUpdate: "agent_thought_chunk",
+        content: {
+          type: "text",
+          text: `Gemini App Pool: ${prevAcc} is in cooldown — continuing on ${alt.email}...\n`,
+        },
+      });
+      if (s.chatId) currentPromptText = buildFailoverHandoffPrompt(s, promptText, prevAcc);
+      s.account = alt.email;
+      s.chatId = null;
+      s.robinId = null;
+      s.windowTitle = null;
+      s.searchHint = null;
+      isNewSessionAssignment = true;
+      saveAccountPool(pool);
+      saveSession(s);
+    }
+  }
+
+  const maxAttempts = Math.max(1, Object.keys(pool.accounts || {}).length);
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const targetAccount = s.account || null;
+    if (targetAccount) triedAccounts.add(targetAccount);
+
+    const isContinuation = Boolean(s.chatId);
+    const expectedSlot = targetAccount ? pool.accounts[targetAccount]?.slot || null : null;
+
+    const baseArgs = [
+      "send",
+      "--model", modelObj.cliArg,
+      ...(modelObj.supportsEffort === false ? [] : ["--effort", normalizeEffortForModel(modelObj.value, s.effort)]),
+      "--timeout", String(TURN_TIMEOUT_S),
+      "--refusal-retries", String(REFUSAL_RETRIES),
+      "--json",
+    ];
+    if (!KEEP_MINIMIZED) baseArgs.push("--no-minimize");
+    if (targetAccount) {
+      baseArgs.push("--account", targetAccount);
+      if (expectedSlot) baseArgs.push("--expected-slot", expectedSlot);
+    }
+
+    // Fast-path: ONLY when Gemini.app is already on BOTH the exact account slot AND windowTitle.
+    let alreadyOpenOnChat = false;
+    if (
+      isContinuation &&
+      s.windowTitle &&
+      s.windowTitle.length > 8 &&
+      !/^Gemini\s*$/i.test(s.windowTitle) &&
+      statusData?.ok &&
+      statusData.windowTitle === s.windowTitle
+    ) {
+      const currentSlot = statusData.userSlot || null;
+      const currentMappedEmail = currentSlot ? pool.slotToEmail[currentSlot] : null;
+      if (!targetAccount || (currentMappedEmail && currentMappedEmail === targetAccount)) {
         alreadyOpenOnChat = true;
       }
-    } catch {}
-  }
-
-  const buildArgs = (overrideChatId) => {
-    const a = [...baseArgs];
-    if (isContinuation) {
-      if (!alreadyOpenOnChat) {
-        a.push("--chat", overrideChatId || s.chatId);
-        if (s.searchHint) a.push("--search-hint", s.searchHint);
-      }
-    } else {
-      a.push("--new-chat");
     }
-    return a;
-  };
 
-  let res = await withPromptFile(promptText, (file) =>
-    runCli(s, [...buildArgs(s.chatId), "--prompt-file", file], (TURN_TIMEOUT_S + 30) * 1000),
-  );
-  if (s.cancelled) return null;
+    const buildArgs = (overrideChatId) => {
+      const a = [...baseArgs];
+      if (isContinuation) {
+        if (!alreadyOpenOnChat) {
+          a.push("--chat", overrideChatId || s.chatId);
+          if (s.searchHint) a.push("--search-hint", s.searchHint);
+        }
+      } else {
+        a.push("--new-chat");
+      }
+      return a;
+    };
 
-  // Retry once with robinId if chatId failed to match in sidebar/search
-  if (!res.data?.ok && res.data?.error?.code === "chat_switch_failed" && s.robinId && s.robinId !== s.chatId) {
-    alreadyOpenOnChat = false;
-    res = await withPromptFile(promptText, (file) =>
-      runCli(s, [...buildArgs(s.robinId), "--prompt-file", file], (TURN_TIMEOUT_S + 30) * 1000),
+    if (targetAccount && attempt === 0) {
+      update(s.id, {
+        sessionUpdate: "agent_thought_chunk",
+        content: {
+          type: "text",
+          text: `Gemini App Pool: using account ${targetAccount}${expectedSlot ? ` (${expectedSlot})` : ""}...\n`,
+        },
+      });
+    }
+
+    let res = await withPromptFile(currentPromptText, (file) =>
+      runCli(s, [...buildArgs(s.chatId), "--prompt-file", file], (TURN_TIMEOUT_S + 30) * 1000),
     );
     if (s.cancelled) return null;
-  }
 
-  const data = res.data;
-  if (!data.ok) {
+    // Retry once with robinId if chatId failed to match in sidebar/search
+    if (!res.data?.ok && res.data?.error?.code === "chat_switch_failed" && s.robinId && s.robinId !== s.chatId) {
+      alreadyOpenOnChat = false;
+      res = await withPromptFile(currentPromptText, (file) =>
+        runCli(s, [...buildArgs(s.robinId), "--prompt-file", file], (TURN_TIMEOUT_S + 30) * 1000),
+      );
+      if (s.cancelled) return null;
+    }
+
+    const data = res.data || {};
     const errCode = data.error?.code || "cli_error";
     const errMsg = data.error?.message || res.stderr || "Gemini App turn failed";
-    throw new AcpError(-32603, `Gemini App (${errCode}): ${errMsg}`);
+    const responseText = String(data.text ?? "");
+    const hitRateLimit =
+      Boolean(data.rateLimited) ||
+      detectRateLimitMessage(responseText) ||
+      (!data.ok && detectRateLimitMessage(errMsg));
+
+    if (hitRateLimit && FAILOVER_ON_LIMIT && targetAccount) {
+      markAccountRateLimited(pool, targetAccount, ACCOUNT_COOLDOWN_MINUTES, responseText || errMsg);
+      const alt = selectPoolAccount(pool, { strategy: POOL_STRATEGY, exclude: [...triedAccounts] });
+      saveAccountPool(pool);
+
+      if (alt.email) {
+        update(s.id, {
+          sessionUpdate: "agent_thought_chunk",
+          content: {
+            type: "text",
+            text: `Gemini App Pool: ${targetAccount} reached limit (cooldown ${ACCOUNT_COOLDOWN_MINUTES}m) — failing over to ${alt.email}...\n`,
+          },
+        });
+        if (isContinuation) {
+          currentPromptText = buildFailoverHandoffPrompt(s, promptText, targetAccount);
+        }
+        s.account = alt.email;
+        s.chatId = null;
+        s.robinId = null;
+        s.windowTitle = null;
+        s.searchHint = null;
+        statusData = null;
+        isNewSessionAssignment = true;
+        saveSession(s);
+        continue;
+      }
+
+      const resetAt = alt.nextAvailableAt ? new Date(alt.nextAvailableAt).toISOString() : "later";
+      throw new AcpError(
+        -32000,
+        `Gemini App Pool: all ${Object.keys(pool.accounts).length} accounts reached rate limit (next reset at ${resetAt}). Last response: ${responseText || errMsg}`,
+      );
+    }
+
+    if (!data.ok) {
+      throw new AcpError(-32603, `Gemini App (${errCode}): ${errMsg}`);
+    }
+
+    const resolvedAccount = (typeof data.account === "string" && data.account.includes("@") ? data.account.toLowerCase() : null) || targetAccount;
+    if (resolvedAccount) {
+      s.account = resolvedAccount;
+      markAccountUsed(pool, resolvedAccount, {
+        isNewSession: isNewSessionAssignment,
+        userSlot: typeof data.userSlot === "string" ? data.userSlot : null,
+      });
+      saveAccountPool(pool);
+    }
+
+    if (data.chatId) s.chatId = data.chatId;
+    if (data.robinId) s.robinId = data.robinId;
+    if (data.windowTitle) s.windowTitle = data.windowTitle;
+    if (!s.searchHint) {
+      s.searchHint = extractSearchHint(data.windowTitle, promptText);
+    }
+    s.turnCount = Number(data.turnIndex || s.turnCount + 1);
+    s.lastUserPrompt = String(promptText || "").slice(0, 800);
+    s.lastAssistantSnippet = responseText.slice(0, 1200);
+    saveSession(s);
+
+    return responseText;
   }
 
-  if (data.chatId) s.chatId = data.chatId;
-  if (data.robinId) s.robinId = data.robinId;
-  if (data.windowTitle) s.windowTitle = data.windowTitle;
-  if (!s.searchHint) {
-    s.searchHint = extractSearchHint(data.windowTitle, promptText);
-  }
-  s.turnCount = Number(data.turnIndex || s.turnCount + 1);
-  saveSession(s);
-
-  return String(data.text ?? "");
+  throw new AcpError(-32000, "Gemini App Pool: failed to complete turn across available accounts.");
 }
 
 // ---------------------------------------------------------------- turn execution (with skills + JSON tool loop)
@@ -1622,6 +2005,7 @@ export async function handleRequest(method, params) {
       const saved = loadStore()[params.sessionId];
       const s = newSession(params.sessionId, params.cwd || saved?.cwd || HOME);
       if (saved) {
+        s.account = saved.account || null;
         s.chatId = saved.chatId || null;
         s.robinId = saved.robinId || null;
         s.searchHint = saved.searchHint || null;
@@ -1633,6 +2017,8 @@ export async function handleRequest(method, params) {
         s.inlinedSkills = new Set(Array.isArray(saved.inlinedSkills) ? saved.inlinedSkills : []);
         s.attachedPaths = new Set(Array.isArray(saved.attachedPaths) ? saved.attachedPaths : []);
         s.toolsPreambleSent = Boolean(saved.toolsPreambleSent);
+        s.lastUserPrompt = saved.lastUserPrompt || null;
+        s.lastAssistantSnippet = saved.lastAssistantSnippet || null;
       }
       return sessionState(s);
     }

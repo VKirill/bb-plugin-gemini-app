@@ -1,7 +1,9 @@
 #!/bin/sh
-# Wrapper that launches GeminiAppBridge.app via macOS LaunchServices (-g background, -W wait, -n new instance).
-# LaunchServices attributes macOS Accessibility (TCC) directly to GeminiAppBridge.app rather than Homebrew `node`,
-# so System Settings -> Privacy & Security -> Accessibility accepts it with '+' and Homebrew Node upgrades never break it.
+# Wrapper for GeminiAppBridge:
+# 1. Runs the native Mach-O binary directly first (fastest, inherits BB/Terminal TCC Accessibility
+#    and survives Swift rebuilds without re-toggling System Settings).
+# 2. If direct execution exits with code 10 (no_accessibility), falls back to LaunchServices
+#    `open -g -W -n -a GeminiAppBridge.app` so standalone GeminiAppBridge.app TCC still works.
 set -eu
 
 APP=""
@@ -15,6 +17,21 @@ done
 if [ -z "$APP" ]; then
   echo '{"ok":false,"error":{"code":"app_bundle_missing","message":"GeminiAppBridge.app not found. Run scripts/install.sh on macOS."}}'
   exit 127
+fi
+
+BIN="$APP/Contents/MacOS/GeminiAppBridge"
+if [ -x "$BIN" ]; then
+  DIRECT_OUT="$(mktemp /tmp/gemini-app-cli-direct-out.XXXXXX)"
+  DIRECT_ERR="$(mktemp /tmp/gemini-app-cli-direct-err.XXXXXX)"
+  DIRECT_RC=0
+  "$BIN" "$@" >"$DIRECT_OUT" 2>"$DIRECT_ERR" || DIRECT_RC=$?
+  if [ "$DIRECT_RC" -ne 10 ]; then
+    [ -s "$DIRECT_ERR" ] && cat "$DIRECT_ERR" >&2
+    [ -s "$DIRECT_OUT" ] && cat "$DIRECT_OUT"
+    rm -f "$DIRECT_OUT" "$DIRECT_ERR" 2>/dev/null || true
+    exit "$DIRECT_RC"
+  fi
+  rm -f "$DIRECT_OUT" "$DIRECT_ERR" 2>/dev/null || true
 fi
 
 OUT="$(mktemp /tmp/gemini-app-cli-out.XXXXXX)"

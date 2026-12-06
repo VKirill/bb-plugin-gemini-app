@@ -15,6 +15,7 @@ export const MODEL_OPTIONS = [
 ];
 
 export const EFFORT_OPTIONS = ["medium", "high"];
+export const POOL_STRATEGY_OPTIONS = ["round-robin", "least-used", "pinned"];
 
 const SETTINGS = {
   defaultModel: {
@@ -56,6 +57,41 @@ const SETTINGS = {
       "Automatically presses Regenerate if consumer Gemini returns a short boilerplate refusal stub (0 = disabled, default 1).",
     experimental_schema: z.number().int().min(0).max(3),
     default: 1,
+  },
+  accountPoolStrategy: {
+    type: "select",
+    label: "Account pooler strategy / Пулер аккаунтов Google",
+    description:
+      "Distributes new BB threads across all Google accounts signed in inside Gemini.app to preserve limits/tokens. Each thread stays pinned to its chosen account so chat history is preserved.",
+    options: POOL_STRATEGY_OPTIONS,
+    experimental_optionLabels: {
+      "round-robin": "Round-robin (равномерно по кругу)",
+      "least-used": "Least-used (наименее загруженный)",
+      pinned: "Pinned (один закреплённый аккаунт)",
+    },
+    default: "round-robin",
+  },
+  pinnedAccount: {
+    type: "string",
+    label: "Pinned Google account / Закреплённый аккаунт (для режима Pinned)",
+    description:
+      "Optional Google email to prefer when strategy is 'pinned'. Ignored in round-robin and least-used modes.",
+    default: "",
+  },
+  accountCooldownMinutes: {
+    type: "number",
+    label: "Rate-limit cooldown (minutes) / Пауза аккаунта при лимите (мин)",
+    description:
+      "Minutes to keep a rate-limited account on cooldown before returning it to the pool (default 30).",
+    experimental_schema: z.number().int().min(1).max(720),
+    default: 30,
+  },
+  failoverOnLimit: {
+    type: "boolean",
+    label: "Auto-failover on quota limit / Автопереключение аккаунта при лимите",
+    description:
+      "Automatically switches to another healthy Google account in the pool when the active account hits a Gemini usage/rate limit.",
+    default: true,
   },
   turnTimeout: {
     type: "number",
@@ -160,12 +196,18 @@ export default function plugin(bb: BbPluginApi): void {
       GEMINI_APP_ENABLE_TOOLS: v.enableTools === false ? "0" : "1",
       GEMINI_APP_ENABLE_SHELL: v.enableShell === false ? "0" : "1",
       GEMINI_APP_NATIVE_MCP: v.nativeMcp === true ? "1" : "0",
-      GEMINI_APP_MCP_CONNECTOR: String(v.mcpConnector ?? "Bb Gemini Mcp").trim(),
+      GEMINI_APP_MCP_CONNECTOR: String(v.mcpConnector ?? "Bb Gemini Commander").trim(),
       GEMINI_APP_AUTO_INLINE_SKILLS: v.autoInlineSkills === false ? "0" : "1",
       GEMINI_APP_FORWARD_INSTRUCTIONS: v.forwardInstructions === false ? "0" : "1",
       GEMINI_APP_LOAD_AGENTS_MD: v.loadAgentsMd === false ? "0" : "1",
       GEMINI_APP_MAX_TOOL_ROUNDS: String(Math.max(1, Math.min(30, Math.floor(Number(v.maxToolRounds ?? 16))))),
       GEMINI_APP_CUSTOM_PREAMBLE: String(v.customPreamble ?? "").trim(),
+      GEMINI_APP_POOL_STRATEGY: POOL_STRATEGY_OPTIONS.includes(String(v.accountPoolStrategy ?? "round-robin"))
+        ? String(v.accountPoolStrategy ?? "round-robin")
+        : "round-robin",
+      GEMINI_APP_PINNED_ACCOUNT: String(v.pinnedAccount ?? "").trim(),
+      GEMINI_APP_COOLDOWN_MINUTES: String(Math.max(1, Math.min(720, Math.floor(Number(v.accountCooldownMinutes ?? 30))))),
+      GEMINI_APP_FAILOVER_ON_LIMIT: v.failoverOnLimit === false ? "0" : "1",
     };
   };
 
@@ -237,7 +279,14 @@ export default function plugin(bb: BbPluginApi): void {
             return { hostId: h.id, name: h.name || h.id, connected, status: null, error: null };
           }
           try {
-            const method = refresh === "models" ? "refreshModels" : "status";
+            const method =
+              refresh === "models"
+                ? "refreshModels"
+                : refresh === "accounts"
+                  ? "refreshAccounts"
+                  : refresh === "reset-cooldowns"
+                    ? "resetCooldowns"
+                    : "status";
             const status = await host.call(method, {}, { hostId: h.id });
             return { hostId: h.id, name: h.name || h.id, connected, status, error: null };
           } catch (e) {
