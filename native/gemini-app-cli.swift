@@ -268,8 +268,18 @@ func selectModelAndEffort(_ axApp: AXUIElement, _ win: AXUIElement, model: Strin
 
     return withPopoverReady(win, keepMinimized: keepMinimized) {
         if let m = model, needModelChange {
-            guard let pop = openModelPopover(axApp),
-                  let mBtn = nodesOf(pop.el).first(where: { $0.role == "AXButton" && matchModelDesc($0.desc, query: m) }) else {
+            var matchedModelBtn: Node? = nil
+            for attempt in 0..<3 {
+                if let pop = openModelPopover(axApp) {
+                    if let mBtn = nodesOf(pop.el).first(where: { $0.role == "AXButton" && matchModelDesc($0.desc, query: m) }) {
+                        matchedModelBtn = mBtn
+                        break
+                    }
+                    closePopovers(axApp)
+                }
+                if attempt < 2 { Thread.sleep(forTimeInterval: 0.6) }
+            }
+            guard let mBtn = matchedModelBtn else {
                 closePopovers(axApp)
                 return (false, "", "Model '\(m)' not found in selector popover.")
             }
@@ -576,8 +586,8 @@ func switchGeminiAccount(_ app: NSRunningApplication, _ axApp: AXUIElement, _ wi
             return (false, false, info.current, info.current, info.accounts, activeUserSlot(), "AXPress failed for account '\(targetEmail)'.")
         }
 
-        // Wait for slot or sidebar to reflect the switched account and input area to become ready
-        let deadline = Date().addingTimeInterval(6.0)
+        // Wait for slot or sidebar to reflect the switched account and composer + model selector to become ready
+        let deadline = Date().addingTimeInterval(8.0)
         var slotChanged = false
         while Date() < deadline {
             Thread.sleep(forTimeInterval: 0.25)
@@ -587,9 +597,10 @@ func switchGeminiAccount(_ app: NSRunningApplication, _ axApp: AXUIElement, _ wi
             }
             let curNodes = fastNodesOf(win)
             let hasInput = curNodes.contains(where: { $0.role == "AXTextArea" && $0.settable })
+            let hasSelector = curNodes.contains(where: { $0.id == "tab_stop_model_selector" && !$0.desc.isEmpty })
             let curSidebar = sidebarChatIds(win)
-            if (slotChanged || curSidebar != sidebarBefore) && hasInput {
-                Thread.sleep(forTimeInterval: 0.5)
+            if (slotChanged || curSidebar != sidebarBefore) && hasInput && hasSelector {
+                Thread.sleep(forTimeInterval: 0.8)
                 break
             }
         }
@@ -1163,7 +1174,7 @@ case "send":
             app, axApp, win,
             targetEmail: targetAcc,
             expectedSlot: cfg.expectedSlot,
-            keepMinimized: cfg.keepMinimized
+            keepMinimized: false
         )
         if !accOk {
             failJson("account_switch_failed", accErr ?? "Failed to switch to account \(targetAcc)", jsonOut: cfg.jsonOut, exitCode: 3)
@@ -1224,7 +1235,12 @@ case "send":
     // 2. Select model & effort
     let (selOk, activeSelector, selErr) = selectModelAndEffort(axApp, win, model: cfg.model, effort: cfg.effort, keepMinimized: cfg.keepMinimized)
     if !selOk {
+        if cfg.keepMinimized { _ = axSetBool(win, kAXMinimizedAttribute, true) }
         failJson("model_select_failed", selErr ?? "Model/effort selection failed", jsonOut: cfg.jsonOut, exitCode: 4)
+    }
+    if cfg.keepMinimized && !isMinimized(win) {
+        _ = axSetBool(win, kAXMinimizedAttribute, true)
+        Thread.sleep(forTimeInterval: 0.2)
     }
 
     // 3. Snapshot before sending
