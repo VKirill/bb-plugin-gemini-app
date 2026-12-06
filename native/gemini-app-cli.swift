@@ -976,7 +976,10 @@ func isBoilerplateRefusal(_ text: String) -> Bool {
         "такие вопросы и задачи не для меня",
         "i'm just a language model",
         "i am just a language model",
-        "as a language model, i can't"
+        "as a language model, i can't",
+        "sorry, something went wrong",
+        "something went wrong. please try",
+        "please try your request again"
     ]
     return patterns.contains(where: { low.contains($0) })
 }
