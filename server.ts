@@ -87,17 +87,17 @@ const SETTINGS = {
   },
   nativeMcp: {
     type: "boolean",
-    label: "Use Native MCP connector / Нативный MCP-коннектор (Bb Gemini Mcp)",
+    label: "Use Native MCP connector / Нативный MCP-коннектор (Bb Gemini Commander)",
     description:
-      "Instructs Gemini.app Ask mode to call its configured remote MCP connector directly instead of JSON Tool Loop. Recommended with Gemini Auto or Gemini 4 Hydrogen (Medium/High).",
-    default: false,
+      "Instructs Gemini.app Ask mode to call its configured remote MCP connector directly instead of JSON Tool Loop.",
+    default: true,
   },
   mcpConnector: {
     type: "string",
     label: "Native MCP connector name / Имя MCP-коннектора",
     description:
       "Exact connector name configured in Gemini.app (Connectors -> Always Allow) when Native MCP mode is enabled.",
-    default: "Bb Gemini Mcp",
+    default: "Bb Gemini Commander",
   },
   autoInlineSkills: {
     type: "boolean",

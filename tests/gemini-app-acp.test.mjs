@@ -385,6 +385,13 @@ test("Pure helper exports work cross-platform (skills parsing, JSON parser, path
     assert.match(mcpPreamble, /Bb Gemini Mcp/);
     assert.match(mcpPreamble, /metamcp_discover/);
     assert.match(mcpPreamble, /repowise_query/);
+
+    // Native Rust Bb Gemini Commander preamble (default)
+    const cmdPreamble = mod.buildToolsPreamble(cwd, 5, { nativeMcp: true, mcpConnector: "Bb Gemini Commander" });
+    assert.match(cmdPreamble, /Bb Gemini Commander/);
+    assert.match(cmdPreamble, /bb_get_instructions/);
+    assert.match(cmdPreamble, /bb_skill_read/);
+    assert.match(cmdPreamble, /mcphub_search/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

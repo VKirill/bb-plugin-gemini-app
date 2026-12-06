@@ -98,7 +98,7 @@ const LOAD_AGENTS_MD = process.env.GEMINI_APP_LOAD_AGENTS_MD !== "0";
 const ENABLE_TOOLS = process.env.GEMINI_APP_ENABLE_TOOLS !== "0";
 const ENABLE_SHELL = process.env.GEMINI_APP_ENABLE_SHELL !== "0";
 const NATIVE_MCP = process.env.GEMINI_APP_NATIVE_MCP === "1";
-const MCP_CONNECTOR = (process.env.GEMINI_APP_MCP_CONNECTOR || "Bb Gemini Mcp").trim();
+const MCP_CONNECTOR = (process.env.GEMINI_APP_MCP_CONNECTOR || "Bb Gemini Commander").trim();
 const AUTO_INLINE_SKILLS = process.env.GEMINI_APP_AUTO_INLINE_SKILLS !== "0";
 const CUSTOM_PREAMBLE = (process.env.GEMINI_APP_CUSTOM_PREAMBLE || "").trim();
 const MAX_TOOL_ROUNDS = Math.max(1, Math.min(30, Number(process.env.GEMINI_APP_MAX_TOOL_ROUNDS || 16)));
@@ -496,8 +496,31 @@ export function isDestructiveCommand(cmd) {
 
 export function buildToolsPreamble(cwd, availableSkillsCount, options = {}) {
   const nativeMcp = options.nativeMcp ?? NATIVE_MCP;
-  const mcpConnector = (options.mcpConnector ?? MCP_CONNECTOR).trim() || "Bb Gemini Mcp";
+  const mcpConnector = (options.mcpConnector ?? MCP_CONNECTOR).trim() || "Bb Gemini Commander";
   if (nativeMcp) {
+    const isCommander = /commander/i.test(mcpConnector);
+    if (isCommander) {
+      return [
+        `[BB NATIVE MCP MODE — КОННЕКТОР "${mcpConnector}"]`,
+        buildProjectSnapshot(cwd),
+        `У тебя подключён нативный Rust MCP-коннектор "${mcpConnector}" (27 инструментов). Для всех действий с файлами, кодом, терминалом, BB Hub, AI Factory (AIF) и MCPHub вызывай ЕГО ИНСТРУМЕНТЫ НАТИВНО (можно параллельно в одном ходе), НЕ пиши JSON-блоки вручную и НЕ открывай Canvas:`,
+        "- BB Hub и скиллы: `bb_get_instructions` (загрузить ~/AGENTS.md и правила проекта), `bb_skills_list` (поиск по всем скиллам BB Hub, вкл. AIF), `bb_skill_read` (прочитать SKILL.md и reference-файлы скилла), `bb_projects_list`, `bb_threads` (`list`/`show`/`output`/`spawn`/`tell` для запуска и проверки дочерних тредов BB).",
+        "- Файлы и поиск: `read_file`, `read_multiple_files`, `write_file`, `edit_block`, `create_directory`, `list_directory`, `move_file`, `trash_file` (используй trash, не rm), `get_file_info`, `search_files`, `search_code`.",
+        cwd
+          ? `- ВАЖНО про пути файлов: всегда передавай ПОЛНЫЕ АБСОЛЮТНЫЕ пути внутри \`${cwd}\` (например \`${cwd}/README.md\`), а не короткие относительные имена!`
+          : "",
+        "- Терминал и процессы: `start_process`, `read_process_output`, `interact_with_process`, `list_sessions`, `force_terminate`, `list_processes`, `kill_process`, `get_system_info`.",
+        "- MCPHub (Telegram, SEO, GitHub, базы данных и внешние MCP-серверы): `mcphub_search`, `mcphub_call`.",
+        availableSkillsCount > 0
+          ? `Доступно скиллов BB в сессии: ${availableSkillsCount} (ищи через \`bb_skills_list\` и читай через \`bb_skill_read(skill="...")\`).`
+          : "",
+        CUSTOM_PREAMBLE ? `Дополнительные правила пользователя:\n${CUSTOM_PREAMBLE}` : "",
+        "После выполнения инструментов отвечай обычным чистым Markdown-текстом.",
+        "[КОНЕЦ ИНСТРУКЦИИ MCP]",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
     return [
       `[BB NATIVE MCP MODE — КОННЕКТОР "${mcpConnector}"]`,
       buildProjectSnapshot(cwd),
