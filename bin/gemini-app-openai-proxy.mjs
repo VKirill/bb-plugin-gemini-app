@@ -17,25 +17,31 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.4.7";
 
 const HOME = os.homedir();
 const HOST = process.env.GEMINI_APP_PROXY_HOST || "127.0.0.1";
 const PORT = Math.max(1, Number(process.env.GEMINI_APP_PROXY_PORT || 7349));
 const STATE_DIR = process.env.GEMINI_APP_STATE_DIR || path.join(HOME, ".gemini-app-bridge");
 const SESSIONS_FILE = process.env.GEMINI_APP_OPENAI_SESSIONS || path.join(STATE_DIR, "openai-sessions.json");
+const POOL_FILE = process.env.GEMINI_APP_POOL_FILE || path.join(STATE_DIR, "account-pool.json");
 const LOCK_FILE = process.env.GEMINI_APP_LOCK_FILE || path.join(STATE_DIR, "window.lock");
 const PROMPT_DIR = path.join(STATE_DIR, "openai-prompts");
 const TURN_TIMEOUT_S = Math.max(30, Number(process.env.GEMINI_APP_TURN_TIMEOUT || 300));
 const QUEUE_TIMEOUT_MS = Math.max(5, Number(process.env.GEMINI_APP_QUEUE_TIMEOUT || 900)) * 1000;
 const KEEP_MINIMIZED = process.env.GEMINI_APP_KEEP_MINIMIZED !== "0";
 const REFUSAL_RETRIES = Math.max(0, Math.min(3, Number(process.env.GEMINI_APP_REFUSAL_RETRIES ?? 1)));
+const POOL_STRATEGY = (process.env.GEMINI_APP_POOL_STRATEGY || "round-robin").trim().toLowerCase();
+const PINNED_ACCOUNT = (process.env.GEMINI_APP_ACCOUNT || "").trim().toLowerCase();
+const ACCOUNT_COOLDOWN_MINUTES = Math.max(1, Number(process.env.GEMINI_APP_ACCOUNT_COOLDOWN_MIN || 30));
+const POOL_DISCOVERY_TTL_MS = Math.max(10_000, Number(process.env.GEMINI_APP_POOL_DISCOVERY_TTL_MS || 5 * 60 * 1000));
+const FAILOVER_ON_LIMIT = process.env.GEMINI_APP_FAILOVER_ON_LIMIT !== "0";
 
 export const MODELS = [
-  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen · Ask", cliArg: "hydrogen" },
-  { id: "gemini-4-neon", name: "Gemini 4 Neon · Ask", cliArg: "neon" },
-  { id: "gemini-4-carbon", name: "Gemini 4 Carbon · Ask", cliArg: "carbon" },
-  { id: "gemini-auto", name: "Gemini Auto · Ask", cliArg: "auto" },
+  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen · Ask", cliArg: "hydrogen", supportsEffort: true },
+  { id: "gemini-4-neon", name: "Gemini 4 Neon · Ask", cliArg: "neon", supportsEffort: true },
+  { id: "gemini-4-carbon", name: "Gemini 4 Carbon · Ask", cliArg: "carbon", supportsEffort: true },
+  { id: "gemini-auto", name: "Gemini Auto · Ask", cliArg: "auto", supportsEffort: false },
 ];
 
 function resolveCliPath() {
@@ -132,7 +138,7 @@ export function formatCompactToolsContract(tools) {
   if (!Array.isArray(tools) || tools.length === 0) return "";
   const lines = [
     "[OPENAI TOOL-CALLING CONTRACT]",
-    "You are acting as the LLM backend inside a coding agent harness (such as Pi). NEVER open Canvas.",
+    "You are acting as the LLM backend inside a coding agent harness (Pi). NEVER open Canvas and DO NOT call external MCP connectors — Pi executes all tools locally.",
     "When you need to call one or more tools from the list below, reply STRICTLY with ONE valid fenced JSON block and NO text outside it:",
     "```json",
     '{"tool_calls":[{"name":"tool_name","arguments":{"param":"value"}}]}',
@@ -404,6 +410,192 @@ function releaseWindowLock(token) {
   } catch {}
 }
 
+// ---------------------------------------------------------------- shared multi-account pool
+
+const RATE_LIMIT_PATTERNS = [
+  /you'?ve reached (?:your )?(?:usage )?limit/i,
+  /reached your limit for/i,
+  /usage limit.*(?:reached|exceeded)/i,
+  /quota.*(?:reached|exceeded|exhausted)/i,
+  /rate limit/i,
+  /too many requests/i,
+  /лимит.*(?:исчерпан|достигнут|превышен)/i,
+  /достигли лимита/i,
+  /превысили лимит/i,
+  /исчерпан лимит/i,
+  /попробуйте позже.*лимит/i,
+  /try again (?:later|in \d+).*(?:limit|quota)/i,
+];
+
+export function detectRateLimitMessage(text) {
+  const s = String(text || "").trim();
+  if (!s || s.length > 1200) return false;
+  return RATE_LIMIT_PATTERNS.some((rx) => rx.test(s));
+}
+
+function createEmptyPool() {
+  return {
+    version: 1,
+    discoveredAt: 0,
+    lastPickedIndex: -1,
+    activeEmail: null,
+    slotToEmail: {},
+    accounts: {},
+  };
+}
+
+export function loadAccountPool(poolFile = POOL_FILE) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(poolFile, "utf8"));
+    if (raw && typeof raw === "object") {
+      return {
+        version: 1,
+        discoveredAt: Number(raw.discoveredAt || 0),
+        lastPickedIndex: Number.isInteger(raw.lastPickedIndex) ? raw.lastPickedIndex : -1,
+        activeEmail: typeof raw.activeEmail === "string" ? raw.activeEmail : null,
+        slotToEmail: raw.slotToEmail && typeof raw.slotToEmail === "object" ? { ...raw.slotToEmail } : {},
+        accounts: raw.accounts && typeof raw.accounts === "object" ? { ...raw.accounts } : {},
+      };
+    }
+  } catch {}
+  return createEmptyPool();
+}
+
+export function saveAccountPool(pool, poolFile = POOL_FILE) {
+  try {
+    fs.mkdirSync(path.dirname(poolFile), { recursive: true });
+    const tmp = `${poolFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(pool, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, poolFile);
+  } catch (e) {
+    log("failed to save account pool:", String(e));
+  }
+}
+
+export function syncDiscoveredAccounts(pool, discoveredEmails, { currentEmail = null, userSlot = null, now = Date.now() } = {}) {
+  const cleanList = [...new Set(
+    (Array.isArray(discoveredEmails) ? discoveredEmails : [])
+      .map((e) => String(e || "").trim().toLowerCase())
+      .filter((e) => e.includes("@")),
+  )];
+  const nextAccounts = {};
+  for (const email of cleanList) {
+    const prev = pool.accounts[email] || {};
+    nextAccounts[email] = {
+      email,
+      slot: typeof prev.slot === "string" ? prev.slot : null,
+      turns: Number(prev.turns || 0),
+      sessions: Number(prev.sessions || 0),
+      lastUsedAt: Number(prev.lastUsedAt || 0),
+      cooldownUntil: Number(prev.cooldownUntil || 0),
+      lastError: typeof prev.lastError === "string" ? prev.lastError : null,
+      rateLimitCount: Number(prev.rateLimitCount || 0),
+    };
+  }
+  pool.accounts = nextAccounts;
+  pool.discoveredAt = now;
+  const cur = currentEmail ? String(currentEmail).trim().toLowerCase() : null;
+  if (cur && nextAccounts[cur]) {
+    pool.activeEmail = cur;
+    if (userSlot) {
+      nextAccounts[cur].slot = userSlot;
+      pool.slotToEmail[userSlot] = cur;
+    }
+  }
+  return pool;
+}
+
+export function selectPoolAccount(pool, options = {}) {
+  const now = options.now ?? Date.now();
+  const strategy = options.strategy || POOL_STRATEGY;
+  const pinnedAccount = (options.pinnedAccount ?? PINNED_ACCOUNT).trim().toLowerCase();
+  const exclude = new Set((options.exclude || []).map((e) => String(e || "").trim().toLowerCase()));
+
+  const ordered = Object.keys(pool.accounts || {});
+  if (ordered.length === 0) return { email: null, allRateLimited: false, nextAvailableAt: 0 };
+
+  const candidates = ordered.filter((email) => !exclude.has(email));
+  if (candidates.length === 0) {
+    return { email: null, allRateLimited: true, nextAvailableAt: 0 };
+  }
+
+  const isHealthy = (email) => Number(pool.accounts[email]?.cooldownUntil || 0) <= now;
+  const healthy = candidates.filter(isHealthy);
+  if (healthy.length === 0) {
+    const nextAvailableAt = Math.min(...candidates.map((e) => Number(pool.accounts[e]?.cooldownUntil || now)));
+    return { email: null, allRateLimited: true, nextAvailableAt };
+  }
+
+  if (strategy === "pinned") {
+    const preferred = pinnedAccount || (pool.activeEmail || "").toLowerCase();
+    if (preferred && healthy.includes(preferred)) {
+      return { email: preferred, allRateLimited: false, nextAvailableAt: 0 };
+    }
+    return { email: healthy[0], allRateLimited: false, nextAvailableAt: 0 };
+  }
+
+  if (strategy === "least-used") {
+    const sorted = [...healthy].sort((a, b) => {
+      const aa = pool.accounts[a];
+      const bb = pool.accounts[b];
+      if ((aa.turns || 0) !== (bb.turns || 0)) return (aa.turns || 0) - (bb.turns || 0);
+      if ((aa.sessions || 0) !== (bb.sessions || 0)) return (aa.sessions || 0) - (bb.sessions || 0);
+      return (aa.lastUsedAt || 0) - (bb.lastUsedAt || 0);
+    });
+    const picked = sorted[0];
+    pool.lastPickedIndex = ordered.indexOf(picked);
+    return { email: picked, allRateLimited: false, nextAvailableAt: 0 };
+  }
+
+  const start = ((Number.isInteger(pool.lastPickedIndex) ? pool.lastPickedIndex : -1) + 1) % ordered.length;
+  for (let offset = 0; offset < ordered.length; offset++) {
+    const idx = (start + offset) % ordered.length;
+    const email = ordered[idx];
+    if (healthy.includes(email)) {
+      pool.lastPickedIndex = idx;
+      return { email, allRateLimited: false, nextAvailableAt: 0 };
+    }
+  }
+  return { email: healthy[0], allRateLimited: false, nextAvailableAt: 0 };
+}
+
+export function markAccountUsed(pool, email, { isNewSession = false, userSlot = null, now = Date.now() } = {}) {
+  const key = String(email || "").trim().toLowerCase();
+  if (!key) return;
+  if (!pool.accounts[key]) {
+    pool.accounts[key] = {
+      email: key,
+      slot: userSlot || null,
+      turns: 0,
+      sessions: 0,
+      lastUsedAt: 0,
+      cooldownUntil: 0,
+      lastError: null,
+      rateLimitCount: 0,
+    };
+  }
+  const entry = pool.accounts[key];
+  entry.turns = Number(entry.turns || 0) + 1;
+  if (isNewSession) entry.sessions = Number(entry.sessions || 0) + 1;
+  entry.lastUsedAt = now;
+  entry.lastError = null;
+  if (Number(entry.cooldownUntil || 0) <= now) entry.cooldownUntil = 0;
+  if (userSlot) {
+    entry.slot = userSlot;
+    pool.slotToEmail[userSlot] = key;
+  }
+  pool.activeEmail = key;
+}
+
+export function markAccountRateLimited(pool, email, cooldownMinutes = ACCOUNT_COOLDOWN_MINUTES, reason = "rate_limit", now = Date.now()) {
+  const key = String(email || "").trim().toLowerCase();
+  if (!key || !pool.accounts[key]) return;
+  const entry = pool.accounts[key];
+  entry.cooldownUntil = now + Math.max(1, cooldownMinutes) * 60 * 1000;
+  entry.rateLimitCount = Number(entry.rateLimitCount || 0) + 1;
+  entry.lastError = String(reason || "rate_limit").slice(0, 240);
+}
+
 // ---------------------------------------------------------------- GeminiAppBridge runner
 
 function extractSearchHint(windowTitle, fallbackPrompt) {
@@ -420,70 +612,264 @@ function extractSearchHint(windowTitle, fallbackPrompt) {
   return firstLine ? firstLine.slice(0, 60) : "";
 }
 
-async function runGeminiTurn({ modelSpec, effort, chatId, searchHint, promptText }) {
-  fs.mkdirSync(PROMPT_DIR, { recursive: true });
-  const promptFile = path.join(PROMPT_DIR, `req-${process.pid}-${randomUUID().slice(0, 8)}.txt`);
-  fs.writeFileSync(promptFile, promptText, { mode: 0o600 });
+function runCliRaw(args, timeoutMs = 30_000) {
+  return new Promise((resolve) => {
+    const cli = resolveCliPath();
+    const child = spawn(cli, args, {
+      env: {
+        ...process.env,
+        PATH: ["/opt/homebrew/bin", "/usr/local/bin", path.join(HOME, ".local", "bin"), process.env.PATH]
+          .filter(Boolean)
+          .join(path.delimiter),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    let killed = false;
+    const timer = setTimeout(() => {
+      killed = true;
+      try { child.kill("SIGTERM"); } catch {}
+    }, timeoutMs);
+    child.stdout.on("data", (d) => (out += d.toString("utf8")));
+    child.stderr.on("data", (d) => (err += d.toString("utf8")));
+    child.on("error", (e) => {
+      clearTimeout(timer);
+      resolve({ stdout: "", stderr: String(e), code: -1, data: null });
+    });
+    child.on("close", (c) => {
+      clearTimeout(timer);
+      let data = null;
+      try {
+        data = JSON.parse(out.trim());
+      } catch {
+        const m = out.match(/\{[\s\S]*\}$/);
+        if (m) {
+          try { data = JSON.parse(m[0]); } catch {}
+        }
+      }
+      resolve({
+        stdout: out,
+        stderr: killed ? `${err}\nTimed out after ${timeoutMs}ms`.trim() : err,
+        code: c ?? -1,
+        data,
+      });
+    });
+  });
+}
 
-  const args = [
-    "send",
-    "--model",
-    modelSpec.cliArg,
-    "--effort",
-    effort,
-    "--timeout",
-    String(TURN_TIMEOUT_S),
-    "--refusal-retries",
-    String(REFUSAL_RETRIES),
-    "--json",
-  ];
-  if (!KEEP_MINIMIZED) args.push("--no-minimize");
-  if (chatId) {
-    args.push("--chat", chatId);
-    if (searchHint) args.push("--search-hint", searchHint);
-  } else {
-    args.push("--new-chat");
+async function ensurePoolDiscovered(pool, statusData = null) {
+  const now = Date.now();
+  const knownCount = Object.keys(pool.accounts || {}).length;
+  const slotCount = Array.isArray(statusData?.userSlots) ? statusData.userSlots.length : 0;
+  const stale = knownCount === 0 || now - (pool.discoveredAt || 0) > POOL_DISCOVERY_TTL_MS || (slotCount > 0 && slotCount !== knownCount);
+  if (!stale) return pool;
+
+  const res = await runCliRaw(["accounts", "--json", ...(KEEP_MINIMIZED ? [] : ["--no-minimize"])], 20_000);
+  if (res?.data?.ok && Array.isArray(res.data.accounts) && res.data.accounts.length > 0) {
+    syncDiscoveredAccounts(pool, res.data.accounts, {
+      currentEmail: res.data.current || null,
+      userSlot: res.data.userSlot || null,
+      now,
+    });
+    saveAccountPool(pool);
+    log("account pool discovered:", res.data.accounts.join(", "), "active=", res.data.current, "slot=", res.data.userSlot);
   }
-  args.push("--prompt-file", promptFile);
+  return pool;
+}
 
+async function runPooledGeminiTurn({
+  modelSpec,
+  effort,
+  matchedSession,
+  messages,
+  startIdx,
+  tools,
+  explicitPromptText = null,
+}) {
   const lockToken = await acquireWindowLock();
   try {
-    const { stdout, stderr, code } = await new Promise((resolve) => {
-      const cli = resolveCliPath();
-      const child = spawn(cli, args, {
-        env: {
-          ...process.env,
-          PATH: ["/opt/homebrew/bin", "/usr/local/bin", path.join(HOME, ".local", "bin"), process.env.PATH]
-            .filter(Boolean)
-            .join(path.delimiter),
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let out = "";
-      let err = "";
-      child.stdout.on("data", (d) => (out += d.toString("utf8")));
-      child.stderr.on("data", (d) => (err += d.toString("utf8")));
-      child.on("error", (e) => resolve({ stdout: "", stderr: String(e), code: -1 }));
-      child.on("close", (c) => resolve({ stdout: out, stderr: err, code: c ?? -1 }));
-    });
-
-    let data = null;
+    const pool = loadAccountPool();
+    let statusData = null;
     try {
-      data = JSON.parse(stdout.trim());
-    } catch {
-      const m = stdout.match(/\{[\s\S]*\}$/);
-      if (m) {
-        try { data = JSON.parse(m[0]); } catch {}
+      const st = await runCliRaw(["status", "--json"], 10_000);
+      if (st?.data?.ok) statusData = st.data;
+    } catch {}
+
+    await ensurePoolDiscovered(pool, statusData);
+
+    let targetAccount = matchedSession?.account ? String(matchedSession.account).trim().toLowerCase() : null;
+    let chatId = matchedSession?.chatId || null;
+    let robinId = matchedSession?.robinId || null;
+    let windowTitle = matchedSession?.windowTitle || null;
+    let searchHint = matchedSession?.searchHint || null;
+    let userSlot = matchedSession?.userSlot || null;
+    let currentPromptText =
+      explicitPromptText !== null
+        ? explicitPromptText
+        : renderMessagesSlice(messages, startIdx, tools, !matchedSession);
+    let isNewSessionAssignment = false;
+
+    if (!targetAccount) {
+      const picked = selectPoolAccount(pool, { strategy: POOL_STRATEGY, pinnedAccount: PINNED_ACCOUNT });
+      if (picked.email) {
+        targetAccount = picked.email;
+        isNewSessionAssignment = true;
+        saveAccountPool(pool);
+      } else if (picked.allRateLimited) {
+        const resetAt = picked.nextAvailableAt ? new Date(picked.nextAvailableAt).toISOString() : "later";
+        throw new Error(`Gemini App Pool: all ${Object.keys(pool.accounts).length} accounts are rate-limited (next available at ${resetAt}).`);
+      }
+    } else if (
+      FAILOVER_ON_LIMIT &&
+      pool.accounts[targetAccount] &&
+      Number(pool.accounts[targetAccount].cooldownUntil || 0) > Date.now()
+    ) {
+      const alt = selectPoolAccount(pool, { strategy: POOL_STRATEGY, exclude: [targetAccount] });
+      if (alt.email) {
+        log(`pinned account ${targetAccount} in cooldown — failing over session to ${alt.email}`);
+        targetAccount = alt.email;
+        chatId = null;
+        robinId = null;
+        windowTitle = null;
+        searchHint = null;
+        userSlot = null;
+        isNewSessionAssignment = true;
+        currentPromptText =
+          explicitPromptText !== null
+            ? explicitPromptText
+            : renderMessagesSlice(messages, 0, tools, true);
+        saveAccountPool(pool);
       }
     }
-    if (!data || !data.ok) {
-      const errMsg = data?.error?.message || stderr.trim() || stdout.trim() || `gemini-app-cli exited with code ${code}`;
-      throw new Error(`GeminiAppBridge error: ${errMsg}`);
+
+    const triedAccounts = new Set();
+    const maxAttempts = Math.max(1, Object.keys(pool.accounts || {}).length);
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (targetAccount) triedAccounts.add(targetAccount);
+      const isContinuation = Boolean(chatId);
+      const expectedSlot = targetAccount ? pool.accounts[targetAccount]?.slot || userSlot || null : null;
+
+      let alreadyOpenOnChat = false;
+      if (
+        isContinuation &&
+        windowTitle &&
+        windowTitle.length > 8 &&
+        !/^Gemini\s*$/i.test(windowTitle) &&
+        statusData?.ok &&
+        statusData.windowTitle === windowTitle
+      ) {
+        const curSlot = statusData.userSlot || null;
+        const curMappedEmail = curSlot ? pool.slotToEmail[curSlot] : null;
+        if (!targetAccount || (curMappedEmail && curMappedEmail === targetAccount)) {
+          alreadyOpenOnChat = true;
+        }
+      }
+
+      const buildArgs = (overrideChatId, promptFile) => {
+        const args = [
+          "send",
+          "--model",
+          modelSpec.cliArg,
+          ...(modelSpec.supportsEffort === false ? [] : ["--effort", effort]),
+          "--timeout",
+          String(TURN_TIMEOUT_S),
+          "--refusal-retries",
+          String(REFUSAL_RETRIES),
+          "--json",
+        ];
+        if (!KEEP_MINIMIZED) args.push("--no-minimize");
+        if (targetAccount) {
+          args.push("--account", targetAccount);
+          if (expectedSlot) args.push("--expected-slot", expectedSlot);
+        }
+        if (isContinuation) {
+          if (!alreadyOpenOnChat) {
+            args.push("--chat", overrideChatId || chatId);
+            if (searchHint) args.push("--search-hint", searchHint);
+          }
+        } else {
+          args.push("--new-chat");
+        }
+        args.push("--prompt-file", promptFile);
+        return args;
+      };
+
+      fs.mkdirSync(PROMPT_DIR, { recursive: true });
+      const promptFile = path.join(PROMPT_DIR, `req-${process.pid}-${randomUUID().slice(0, 8)}.txt`);
+      fs.writeFileSync(promptFile, currentPromptText, { mode: 0o600 });
+
+      let res;
+      try {
+        res = await runCliRaw(buildArgs(chatId, promptFile), (TURN_TIMEOUT_S + 30) * 1000);
+        if (!res.data?.ok && res.data?.error?.code === "chat_switch_failed" && robinId && robinId !== chatId) {
+          alreadyOpenOnChat = false;
+          res = await runCliRaw(buildArgs(robinId, promptFile), (TURN_TIMEOUT_S + 30) * 1000);
+        }
+      } finally {
+        try { fs.unlinkSync(promptFile); } catch {}
+      }
+
+      const data = res.data || {};
+      const errCode = data.error?.code || "cli_error";
+      const errMsg = data.error?.message || res.stderr.trim() || res.stdout.trim() || `gemini-app-cli exited with code ${res.code}`;
+      const responseText = String(data.text ?? "");
+      const hitRateLimit =
+        Boolean(data.rateLimited) ||
+        detectRateLimitMessage(responseText) ||
+        (!data.ok && detectRateLimitMessage(errMsg));
+      const hitFailedTurn = !data.ok && errCode === "failed_turn";
+
+      if ((hitRateLimit || hitFailedTurn) && FAILOVER_ON_LIMIT && targetAccount) {
+        const cdMins = hitRateLimit ? ACCOUNT_COOLDOWN_MINUTES : Math.min(5, ACCOUNT_COOLDOWN_MINUTES);
+        markAccountRateLimited(pool, targetAccount, cdMins, responseText || errMsg);
+        const alt = selectPoolAccount(pool, { strategy: POOL_STRATEGY, exclude: [...triedAccounts] });
+        saveAccountPool(pool);
+        if (alt.email) {
+          log(`account ${targetAccount} ${hitRateLimit ? "hit rate limit" : "returned failed_turn"} (cooldown ${cdMins}m) — failing over to ${alt.email}`);
+          targetAccount = alt.email;
+          chatId = null;
+          robinId = null;
+          windowTitle = null;
+          searchHint = null;
+          userSlot = null;
+          statusData = null;
+          isNewSessionAssignment = true;
+          currentPromptText =
+            explicitPromptText !== null
+              ? explicitPromptText
+              : renderMessagesSlice(messages, 0, tools, true);
+          continue;
+        }
+        throw new Error(`Gemini App Pool: ${targetAccount} ${hitRateLimit ? "hit usage limit" : "failed turn"} and no other healthy accounts remain (${errMsg}).`);
+      }
+
+      if (!data.ok) {
+        throw new Error(`GeminiAppBridge error: ${errMsg}`);
+      }
+
+      const effectiveAccount = (typeof data.account === "string" && data.account.trim().toLowerCase()) || targetAccount;
+      const effectiveSlot = (typeof data.userSlot === "string" && data.userSlot) || expectedSlot || null;
+      if (effectiveAccount) {
+        markAccountUsed(pool, effectiveAccount, {
+          isNewSession: isNewSessionAssignment,
+          userSlot: effectiveSlot,
+        });
+        saveAccountPool(pool);
+      }
+
+      return {
+        data,
+        account: effectiveAccount,
+        userSlot: effectiveSlot,
+        promptText: currentPromptText,
+      };
     }
-    return data;
+
+    throw new Error("Gemini App Pool: exhausted retry attempts without a valid response.");
   } finally {
     releaseWindowLock(lockToken);
-    try { fs.unlinkSync(promptFile); } catch {}
   }
 }
 
@@ -521,8 +907,29 @@ export function createProxyServer() {
 
     if (req.method === "GET" && (url === "/health" || url === "/")) {
       const sessions = loadSessions();
+      const pool = loadAccountPool();
+      const now = Date.now();
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, service: "gemini-app-openai-proxy", version: VERSION, models: MODELS.map((m) => m.id), activeSessions: sessions.length }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          service: "gemini-app-openai-proxy",
+          version: VERSION,
+          models: MODELS.map((m) => m.id),
+          activeSessions: sessions.length,
+          pool: {
+            strategy: POOL_STRATEGY,
+            activeEmail: pool.activeEmail,
+            accounts: Object.values(pool.accounts || {}).map((a) => ({
+              email: a.email,
+              slot: a.slot,
+              turns: a.turns,
+              sessions: a.sessions,
+              inCooldown: Number(a.cooldownUntil || 0) > now,
+            })),
+          },
+        }),
+      );
       return;
     }
 
@@ -577,30 +984,60 @@ export function createProxyServer() {
       try {
         const sessions = loadSessions();
         const matched = matchSessionByPrefix(sessions, messages, modelSpec.id);
-        const isFirstTurn = !matched;
         const startIdx = matched ? matched.startIdx : 0;
-        let chatId = matched ? matched.session.chatId : null;
-        let searchHint = matched ? matched.session.searchHint : null;
 
-        const promptText = renderMessagesSlice(messages, startIdx, tools, isFirstTurn);
         log(
-          `POST /v1/chat/completions model=${modelSpec.id} effort=${effort} stream=${stream} tools=${tools.length} msgs=${messages.length} mode=${matched ? `continue(${chatId},delta=${messages.length - startIdx})` : "new"} promptChars=${promptText.length}`,
+          `POST /v1/chat/completions model=${modelSpec.id} effort=${effort} stream=${stream} tools=${tools.length} msgs=${messages.length} mode=${matched ? `continue(${matched.session.chatId},acc=${matched.session.account || "auto"},delta=${messages.length - startIdx})` : "new"}`,
         );
 
-        let turnData = await runGeminiTurn({ modelSpec, effort, chatId, searchHint, promptText });
-        chatId = turnData.chatId || chatId;
-        searchHint = searchHint || extractSearchHint(turnData.windowTitle, promptText);
+        let result = await runPooledGeminiTurn({
+          modelSpec,
+          effort,
+          matchedSession: matched?.session || null,
+          messages,
+          startIdx,
+          tools,
+        });
+        let turnData = result.data;
+        let activeAccount = result.account;
+        let activeUserSlot = result.userSlot;
+        let promptText = result.promptText;
+        let chatId = turnData.chatId || matched?.session?.chatId || null;
+        let robinId = turnData.robinId || matched?.session?.robinId || null;
+        let windowTitle = turnData.windowTitle || matched?.session?.windowTitle || null;
+        let searchHint = matched?.session?.searchHint || extractSearchHint(windowTitle, promptText);
         let parsed = parseModelToolCalls(turnData.text, tools);
 
         // One automatic repair turn if Gemini emitted malformed JSON tool_calls
         if (parsed.kind === "malformed_json" && chatId) {
-          log(`malformed JSON tool_calls (${parsed.error}), running 1 repair turn on ${chatId}`);
+          log(`malformed JSON tool_calls (${parsed.error}), running 1 repair turn on ${chatId} (${activeAccount || "auto"})`);
           const repairPrompt = `Your previous JSON tool_calls block failed JSON.parse (${parsed.error}). Reply STRICTLY with one valid \`\`\`json ... \`\`\` block containing {"tool_calls":[...]} (escape newlines as \\n and quotes as \\").`;
-          turnData = await runGeminiTurn({ modelSpec, effort, chatId, searchHint, promptText: repairPrompt });
+          result = await runPooledGeminiTurn({
+            modelSpec,
+            effort,
+            matchedSession: {
+              chatId,
+              robinId,
+              account: activeAccount,
+              userSlot: activeUserSlot,
+              windowTitle,
+              searchHint,
+            },
+            messages,
+            startIdx,
+            tools,
+            explicitPromptText: repairPrompt,
+          });
+          turnData = result.data;
+          activeAccount = result.account || activeAccount;
+          activeUserSlot = result.userSlot || activeUserSlot;
+          chatId = turnData.chatId || chatId;
+          robinId = turnData.robinId || robinId;
+          windowTitle = turnData.windowTitle || windowTitle;
           parsed = parseModelToolCalls(turnData.text, tools);
         }
 
-        // Persist updated session prefix (including the assistant message we're about to return!)
+        // Persist updated session prefix + account affinity (including the assistant message we're about to return!)
         const assistantMsg =
           parsed.kind === "tool_calls"
             ? { role: "assistant", content: null, tool_calls: parsed.toolCalls }
@@ -608,9 +1045,11 @@ export function createProxyServer() {
         const nextFingerprints = [...messages.map(fingerprintMessage), fingerprintMessage(assistantMsg)];
         const updatedSession = {
           chatId,
-          robinId: turnData.robinId || matched?.session?.robinId || null,
+          robinId,
+          account: activeAccount || null,
+          userSlot: activeUserSlot || null,
           searchHint,
-          windowTitle: turnData.windowTitle || matched?.session?.windowTitle || null,
+          windowTitle,
           modelId: modelSpec.id,
           fingerprints: nextFingerprints,
           at: Date.now(),

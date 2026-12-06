@@ -128,6 +128,43 @@ test("OpenAI proxy HTTP server serves /health, /v1/models, and streaming /v1/cha
       const sseText = await sseRes.text();
       assert.match(sseText, /Ping Pi Proxy/);
       assert.match(sseText, /data: \[DONE\]/);
+
+      // Second independent session rotates to acc2@gmail.com via round-robin
+      const r2 = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-4-hydrogen",
+          stream: false,
+          messages: [{ role: "user", content: "Second independent session" }],
+        }),
+      }).then((r) => r.json());
+      assert.match(r2.choices[0].message.content, /Second independent session/);
+
+      const hAfter = await fetch(`${base}/health`).then((r) => r.json());
+      assert.equal(hAfter.pool.accounts.length, 2);
+      assert.equal(hAfter.pool.accounts.find((a) => a.email === "acc1@gmail.com").turns, 1);
+      assert.equal(hAfter.pool.accounts.find((a) => a.email === "acc2@gmail.com").turns, 1);
+
+      // Rate-limit failover: when acc1 hits limit, proxy transparently fails over to acc2
+      process.env.MOCK_CLI_RATE_LIMIT_ACCOUNT = "acc1@gmail.com";
+      try {
+        const r3 = await fetch(`${base}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "gemini-4-neon",
+            stream: false,
+            messages: [{ role: "user", content: "Failover test message" }],
+          }),
+        }).then((r) => r.json());
+        assert.match(r3.choices[0].message.content, /Failover test message/);
+        const hFailover = await fetch(`${base}/health`).then((r) => r.json());
+        assert.equal(hFailover.pool.accounts.find((a) => a.email === "acc1@gmail.com").inCooldown, true);
+        assert.equal(hFailover.pool.accounts.find((a) => a.email === "acc2@gmail.com").turns, 2);
+      } finally {
+        delete process.env.MOCK_CLI_RATE_LIMIT_ACCOUNT;
+      }
     } finally {
       server.close();
     }
